@@ -1,0 +1,507 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>荒野手札 · 放置助手</title>
+  <link rel="icon" href="icons/32.png">
+  <link rel="stylesheet" href="panel.css">
+  <script type="module" src="panel.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="fire" viewBox="0 0 24 24"><path d="M12 2c1 6-6 7-4 12-2-1-3-3-3-4-5 12 14 17 15 5 .4-5-3-10-8-13Z"/><path d="M10 21c-2-4 2-5 3-8 3 3 3 6 1 8"/></symbol>
+    <symbol id="route" viewBox="0 0 24 24"><path d="m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2ZM9 3v16m6-14v16"/></symbol>
+    <symbol id="hammer" viewBox="0 0 24 24"><path d="m14 11-9 10-3-3 10-9m-3-3 4-4 5 2 4 4-4 4-4-4-2 1Z"/></symbol>
+    <symbol id="coins" viewBox="0 0 24 24"><ellipse cx="9" cy="6" rx="7" ry="3"/><path d="M2 6v4c0 2 3 3 6 3m8-7v3M2 10v4c0 2 2 3 5 3"/><circle cx="16" cy="15.5" r="6"/><path d="M16 14v3"/></symbol>
+    <symbol id="bell" viewBox="0 0 24 24"><path d="M5 9a7 7 0 1 1 14 0v4l2 4H3l2-4zm5 11q2 3 4 0"/></symbol>
+    <symbol id="bag" viewBox="0 0 24 24"><path d="M9 5V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1m-5 0h4a6 6 0 0 1 6 6v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-9a6 6 0 0 1 6-6ZM8 21v-7h8v7m-6-11h4"/></symbol>
+    <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 5 2.2c-1 .7-2 1-2 2.3M12 17h.01"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+    <symbol id="out" viewBox="0 0 24 24"><path d="M5 19 19 5M8 5h11v11"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="watch" viewBox="0 0 24 24"><circle cx="12" cy="14" r="8"/><path d="M12 10v4l3 1M10 2h4m-2 0v4m7 2 2-2"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></symbol>
+    <symbol id="rank" viewBox="0 0 24 24"><path d="M3 20h18M5 16v-5h3v5m3 0V5h3v11m3 0V8h3v8"/></symbol>
+    <symbol id="compass" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m16 8-2.5 5.5L8 16l2.5-5.5ZM12 1v3m0 16v3M1 12h3m16 0h3"/></symbol>
+  </svg>
+  <header>
+    <div class="bar">
+      <img src="icons/48.png" alt="" width="32" height="32">
+      <h1>荒野手札</h1>
+      <span id="connection" class="status" role="status">连接中</span>
+      <button class="link" id="exitDemo" hidden>退出示例</button>
+      <button id="helpOpen" class="icon-button" aria-label="使用说明" title="使用说明"><svg><use href="#help"/></svg></button>
+      <button id="collapse" class="icon-button" aria-label="收起手札" title="收起手札（Esc）" hidden><svg><use href="#close"/></svg></button>
+    </div>
+    <nav role="tablist" aria-label="助手工具">
+      <button role="tab" id="tab-watch" aria-controls="watchPane" aria-selected="true"><svg><use href="#fire"/></svg>挂机</button>
+      <button role="tab" id="tab-plan" aria-controls="planPane" aria-selected="false" tabindex="-1"><svg><use href="#route"/></svg>规划</button>
+      <button role="tab" id="tab-batch" aria-controls="batchPane" aria-selected="false" tabindex="-1"><svg><use href="#hammer"/></svg>合成表</button>
+      <button role="tab" id="tab-sale" aria-controls="salePane" aria-selected="false" tabindex="-1"><svg><use href="#coins"/></svg>市场</button>
+      <button role="tab" id="tab-worth" aria-controls="worthPane" aria-selected="false" tabindex="-1"><svg><use href="#bag"/></svg>身家</button>
+      <button role="tab" id="tab-rank" aria-controls="rankPane" aria-selected="false" tabindex="-1"><svg><use href="#rank"/></svg>对比</button>
+      <button role="tab" id="tab-adventure" aria-controls="adventurePane" aria-selected="false" tabindex="-1"><svg><use href="#compass"/></svg>冒险</button>
+    </nav>
+  </header>
+  <main>
+    <section role="tabpanel" id="watchPane" aria-labelledby="tab-watch">
+      <article id="welcome" class="card">
+        <div class="scenery">
+          <span class="overline">WILDREACH IDLE</span>
+          <h2 id="welcomeTitle">正在寻找游戏</h2>
+        </div>
+        <div class="pad stack">
+          <p id="welcomeHint">切换到游戏标签页，助手就会自动连接。</p>
+          <div class="actions">
+            <a href="https://cn.wildreachidle.com/" target="_blank" rel="noreferrer" class="button primary" id="openGame">打开游戏<svg><use href="#out"/></svg></a>
+            <button id="enterDemo">体验示例</button>
+          </div>
+        </div>
+      </article>
+      <article id="overview" class="card" hidden>
+        <div class="scenery">
+          <span class="status" id="jobState"></span>
+          <h2 id="jobName"></h2>
+          <p id="skill"></p>
+        </div>
+        <div class="pad stack">
+          <p id="jobNote" class="hint" hidden></p>
+          <div class="stack small-gap" id="step">
+            <div class="line"><span>单次进度</span><strong id="stepTime"></strong></div>
+            <progress id="stepBar" aria-label="单次工作进度" max="1"></progress>
+          </div>
+          <div class="metrics">
+            <div><span>理论次数 / 时</span><strong id="speed"></strong></div>
+            <div><span id="leftLabel">剩余次数</span><strong id="left"></strong></div>
+            <div><span>预计完成</span><strong id="finish" class="gold"></strong></div>
+          </div>
+          <div class="line divided"><span>工作队列</span><strong id="queue"></strong></div>
+          <p id="queueItems" class="hint" hidden></p>
+          <p id="timingHint" class="hint"></p>
+        </div>
+      </article>
+      <button id="routeAlert" class="card route-alert" hidden></button>
+      <article id="record" class="card pad stack" hidden>
+        <div class="heading">
+          <h2><svg><use href="#watch"/></svg>本次记录</h2>
+          <span class="clock" id="sessionTime"></span>
+          <button class="link" id="resetSession" title="从当前余额重新计算">重新计时</button>
+        </div>
+        <div class="metrics">
+          <div><span>银币余额</span><strong id="silver"></strong></div>
+          <div><span>银币增减</span><strong id="delta"></strong></div>
+          <div><span>折合 / 时</span><strong id="hourly"></strong></div>
+        </div>
+        <p class="hint" id="sessionHint"></p>
+        <div class="stack small-gap divided">
+          <div class="line"><span class="inline"><svg><use href="#bag"/></svg>背包</span><strong id="bagCount"></strong></div>
+          <progress id="bagBar" aria-label="背包使用率" max="1"></progress>
+        </div>
+      </article>
+      <article id="shortcuts" class="card pad">
+        <h2>随手算</h2>
+        <p class="hint">点「体验示例」试用合成表、行情和技能排行。</p>
+        <button class="shortcut" data-goto="plan"><svg><use href="#route"/></svg>采集与升级时间<svg><use href="#arrow"/></svg></button>
+        <button class="shortcut" data-goto="batch"><svg><use href="#hammer"/></svg>制作缺料与成本<svg><use href="#arrow"/></svg></button>
+        <button class="shortcut" data-goto="sale"><svg><use href="#coins"/></svg>市场税后利润<svg><use href="#arrow"/></svg></button>
+        <button class="shortcut" data-goto="worth"><svg><use href="#bag"/></svg>身家与库存明细<svg><use href="#arrow"/></svg></button>
+        <button class="shortcut" data-goto="rank"><svg><use href="#rank"/></svg>赚钱与升级方案<svg><use href="#arrow"/></svg></button>
+      </article>
+      <article class="card pad" id="notifications">
+        <div class="heading">
+          <h2><svg><use href="#bell"/></svg>挂机提醒</h2>
+          <button class="link" id="testAlert">发送测试</button>
+        </div>
+        <label class="switch">停工或回到待机<input type="checkbox" role="switch" data-alert="stop"></label>
+        <label class="switch">背包装满<input type="checkbox" role="switch" data-alert="full"></label>
+        <label class="switch">当前技能升级<input type="checkbox" role="switch" data-alert="level"></label>
+        <p class="hint" id="alertHint">可以收起侧栏，请保持游戏标签页打开。浏览器休眠时提醒可能延迟。</p>
+      </article>
+    </section>
+
+    <section role="tabpanel" id="planPane" aria-labelledby="tab-plan" hidden>
+      <article class="card pad source stack">
+        <div class="heading">
+          <div><p class="eyebrow">规划项目</p><h2 id="planTitle">采集或制作</h2></div>
+          <button class="primary compact" id="pickPlan">选择项目</button>
+        </div>
+        <p class="hint" id="planFacts"></p>
+        <button class="route-alert" id="planRoute" hidden></button>
+        <button class="compact" id="planNext" hidden></button>
+        <div id="planFromGame" class="stack small-gap divided" hidden>
+          <div class="heading">
+            <div><p class="eyebrow" id="planSource"></p><h2 id="selectionName"></h2></div>
+            <button class="compact" id="usePlan" disabled>用这个</button>
+          </div>
+          <p class="hint" id="selectionInfo"></p>
+          <div id="levelPlans" class="stack small-gap" hidden></div>
+        </div>
+      </article>
+      <article class="card pad stack">
+        <div class="heading"><h2>想攒到多少？</h2><button class="link" data-reset="plan">重置</button></div>
+        <div class="fields">
+          <label><span id="planTargetLabel">目标总数（含已有）</span><input data-bind="plan.target" inputmode="numeric" data-type="count" placeholder="例如 100"></label>
+          <label><span id="planOwnedLabel">现在已有</span><input data-bind="plan.owned" inputmode="numeric" data-type="count"></label>
+        </div>
+        <p class="hint" id="planExample">例如已有 20 件，想攒到 100 件，就再做 80 件。</p>
+        <details id="planAdvanced">
+          <summary>手动调整速度和经验</summary>
+          <div class="stack">
+            <label>项目名称<input data-bind="plan.name" maxlength="50" placeholder="例如开采铜矿"></label>
+            <div class="segmented" aria-label="计算方式" role="group">
+              <button data-mode="rate" aria-pressed="true">按时产</button>
+              <button data-mode="turn" aria-pressed="false">按单次</button>
+            </div>
+            <label id="rateInputs">每小时产量<input data-bind="plan.rate" inputmode="decimal" data-type="decimal" data-positive placeholder="如 720"></label>
+            <div class="fields" id="turnInputs" hidden>
+              <label>单次耗时（秒）<input data-bind="plan.seconds" inputmode="decimal" data-type="decimal" data-positive placeholder="如 5"></label>
+              <label>单次产出<input data-bind="plan.perTurn" inputmode="numeric" data-type="count" data-positive></label>
+            </div>
+            <div class="fields">
+              <label>每小时可得经验<input data-bind="plan.xpRate" inputmode="decimal" data-type="decimal" data-positive placeholder="例如 6000"></label>
+              <label>升级还差经验<input data-bind="plan.xpNeed" inputmode="decimal" data-type="decimal" placeholder="只影响升级时间"></label>
+            </div>
+            <button id="useSkill" hidden></button>
+          </div>
+        </details>
+      </article>
+      <article class="card pad results stack">
+        <div class="line"><h2>预计用时</h2><strong id="planTime" class="big"></strong></div>
+        <div class="line"><span>目标还差</span><strong id="planGap"></strong></div>
+        <div class="line"><span>现在开始，约完成于</span><strong id="planEnd"></strong></div>
+        <div class="line"><span>期间可得经验</span><strong id="planXP"></strong></div>
+        <div class="line"><span>升到下一级用时</span><strong id="planLevel"></strong></div>
+        <p class="hint" id="planHint"></p>
+      </article>
+    </section>
+
+    <section role="tabpanel" id="batchPane" aria-labelledby="tab-batch" hidden>
+      <article class="card pad stack" id="recipeCard">
+        <div class="heading">
+          <h2><svg><use href="#hammer"/></svg>合成图鉴</h2>
+          <button class="link" id="openPicks">查看自选</button>
+        </div>
+        <div id="atlasLayout" class="stack">
+          <div id="atlasIndex" class="stack small-gap">
+            <input type="search" id="recipeSearch" placeholder="搜物品、材料、技能或怪物" aria-label="搜索合成图鉴" maxlength="60" enterkeyhint="search">
+            <div class="segmented" role="group" aria-label="图鉴目录">
+              <button data-shelf="craft" aria-pressed="true">配方</button>
+              <button data-shelf="all" aria-pressed="false">物品</button>
+              <button data-shelf="stars" aria-pressed="false">收藏</button>
+              <button data-shelf="recent" aria-pressed="false">最近</button>
+            </div>
+            <div id="atlasFilters" class="fields">
+              <select aria-label="制作技能" id="recipeSkill"></select>
+              <select aria-label="制作条件" id="recipeScope"><option value="all">全部等级</option><option value="eligible">等级可做</option><option value="ready">现料够做</option><option value="next">即将解锁</option></select>
+            </div>
+            <div class="heading">
+              <small id="recipeHint" role="status"></small>
+              <select id="recipeLevel" aria-label="等级段"></select>
+            </div>
+            <div class="atlas-pager" id="atlasPager">
+              <button class="compact" id="atlasPrev" aria-label="上一页">‹</button>
+              <select id="atlasPage" aria-label="跳到第几页"></select>
+              <button class="compact" id="atlasNext" aria-label="下一页">›</button>
+            </div>
+            <div id="recipeRows" class="atlas-grid"></div>
+            <p id="atlasHelp" class="hint">点物品查来源和用途。电脑悬停按 <kbd>R</kbd> 查配方，按 <kbd>U</kbd> 查用途。</p>
+          </div>
+          <div id="atlasDetail" class="stack" hidden>
+            <div id="atlasTop" class="stack"></div>
+            <div id="atlasUsesFilter" class="fields" hidden>
+              <input type="search" id="atlasFind" placeholder="搜成品或技能" aria-label="在用途中搜索成品或技能" maxlength="60" enterkeyhint="search">
+              <select id="atlasScope" aria-label="用途条件">
+                <option value="all">全部用途</option><option value="eligible">等级可做</option><option value="ready">现料够做</option><option value="next">即将解锁</option>
+              </select>
+            </div>
+            <div id="atlasResults" class="stack"></div>
+          </div>
+        </div>
+        <button class="compact" id="resumeBatch" hidden>继续上次试算</button>
+      </article>
+      <article id="batchSelection" class="card pad source stack" hidden>
+        <div class="heading">
+          <div><p class="eyebrow" id="batchLabel"></p><h2 id="batchTitle"></h2></div>
+          <button class="compact" id="backRecipes">换配方</button>
+        </div>
+        <div class="fields" id="batchScale">
+          <label>制作几次<input id="batchTurns" value="1" inputmode="numeric" data-type="count" data-positive></label>
+          <button id="useStock" class="compact"></button>
+        </div>
+        <p class="hint" id="batchFacts"></p>
+        <button class="route-alert" id="batchRoute" hidden></button>
+        <div id="ingredientList"></div>
+      </article>
+      <article id="batchResults" class="card pad results stack" hidden>
+        <div class="line"><h2>整批成本</h2><strong class="big" id="batchTotal"></strong></div>
+        <div class="line"><span>平均每件成本</span><strong id="batchUnit"></strong></div>
+        <div class="line"><span>只买缺少的材料</span><strong id="batchPurchase"></strong></div>
+        <p class="hint" id="batchHint"></p>
+        <div class="stack small-gap divided" id="batchOffers"></div>
+        <button class="primary" id="toSale" disabled>试算其他售价<svg><use href="#arrow"/></svg></button>
+        <div class="actions"><button class="compact" id="planBatch">按这批规划</button><button class="compact" id="compareBatch">加入对比</button></div>
+      </article>
+      <details class="card pad" id="batchEditor">
+        <summary>手动填写或修改配方</summary>
+        <div class="stack">
+          <div id="batchFromGame" class="stack small-gap">
+            <div class="heading">
+              <div><p class="eyebrow">游戏中正在查看</p><h2 id="batchSource"></h2></div>
+              <button class="compact" id="useBatch" disabled>用这个</button>
+            </div>
+            <p class="hint" id="batchInfo"></p>
+          </div>
+          <div class="heading"><h2>整批用料</h2><button class="link" data-reset="batch">重置</button></div>
+          <div class="product-fields">
+            <label>产物名称<input data-bind="batch.name" maxlength="50" placeholder="如铜锭"></label>
+            <label>品级<select data-bind="batch.rarity" data-grade-select></select></label>
+          </div>
+          <div class="fields">
+            <label>这批做出几件<input data-bind="batch.output" inputmode="numeric" data-type="count" data-positive></label>
+            <label>整批制作费（银）<input data-bind="batch.fee" inputmode="decimal" data-type="money"></label>
+          </div>
+          <p class="hint">已有材料也计入成本。免费填 0，留空表示待报价。</p>
+          <button class="compact" id="priceMaterials" disabled>按左一补齐材料价</button>
+          <div id="materials"></div>
+          <button id="addMaterial" class="dashed"><svg><use href="#plus"/></svg>添加材料</button>
+          <div class="heading divided" id="optionEditor"><h2><svg><use href="#rank"/></svg>手动对比参数</h2></div>
+          <div class="fields">
+            <label>技能<input data-bind="batch.skill" maxlength="24" placeholder="如锻造"></label>
+            <label>整批耗时（秒）<input data-bind="batch.seconds" data-type="decimal" data-positive inputmode="decimal" placeholder="对比时需要"></label>
+            <label>整批经验<input data-bind="batch.experience" data-type="decimal" inputmode="decimal" placeholder="升级对比用"></label>
+            <label>缺价时的售价<input data-bind="batch.salePrice" data-type="count" data-positive inputmode="numeric" placeholder="选填，整数银币"></label>
+          </div>
+          <p class="hint">比较时优先套用行情，缺价时使用手填价。无材料的采集可移除材料行，费用填 0。</p>
+          <button class="compact" id="saveOption">保存手填方案并对比</button>
+        </div>
+      </details>
+    </section>
+
+    <section role="tabpanel" id="salePane" aria-labelledby="tab-sale" hidden>
+      <article class="card pad source stack">
+        <div class="heading">
+          <h2 id="marketName">市场行情</h2>
+          <button class="primary compact" id="pickSale">选物品试算</button>
+        </div>
+        <p class="hint" id="marketInfo"></p>
+        <div id="marketSync" hidden>
+          <div class="heading">
+            <label class="switch">后台读行情<input type="checkbox" role="switch" id="marketAuto" aria-describedby="syncHint"></label>
+            <button class="compact" id="marketOnce" aria-describedby="syncState">读取一次</button>
+          </div>
+          <p class="hint" id="syncState" role="status"></p>
+          <p class="hint" id="syncHint">开启后，游戏在前台时每 5 分钟查询一次市场目录。无需开市场，不会下单。</p>
+        </div>
+        <div id="quoteButtons" class="fields" hidden>
+          <button data-quote="ask"><span>左一 · 最低卖价</span><strong id="askPrice"></strong><small id="askQty"></small></button>
+          <button data-quote="bid"><span>右一 · 最高收购</span><strong id="bidPrice"></strong><small id="bidQty"></small></button>
+        </div>
+        <button id="useTicket" hidden></button>
+      </article>
+      <div class="segmented" role="group" aria-label="市场工具">
+        <button data-market-page="book" aria-pressed="true" id="bookTab">行情簿</button>
+        <button data-market-page="calculator" aria-pressed="false">售价试算</button>
+      </div>
+      <article id="bookCard" class="card pad stack">
+        <div class="heading">
+          <h2>本机行情</h2>
+          <button class="link" id="importPrices">导入</button>
+          <input type="file" id="priceFile" accept=".json,application/json" aria-label="导入本站行情文件" hidden>
+          <button class="link" id="exportPrices">导出</button>
+          <button class="link" id="clearPrices">清空</button>
+        </div>
+        <input id="bookSearch" type="search" aria-label="搜索行情" placeholder="搜索商品、品级或强化等级" maxlength="60">
+        <p class="hint" id="bookTip"></p>
+        <div class="price-grid column-labels"><span>商品 / 记录时间</span><span>左一 · 卖</span><span>右一 · 收</span></div>
+        <div id="bookRows"></div>
+        <button class="dashed" id="bookMore" hidden>显示更多</button>
+        <p class="hint">点击价格试算。「总」是挂单总量，不是一档量；「×」是详情中的一档量。未分级列表价仅作普通未强化参考，行情满 24 小时不再套用。</p>
+      </article>
+      <article class="card pad stack" data-calculator hidden>
+        <div class="heading"><h2 id="saleTitle">出售试算</h2><button class="link" data-reset="sale">重置</button></div>
+        <p id="saleChoice" class="hint">点「选物品试算」或在行情簿中点价格。</p>
+        <button id="saleReference" class="route-alert" hidden></button>
+        <div class="fields" id="salePrices" hidden>
+          <button class="compact" data-sale-side="ask"></button>
+          <button class="compact" data-sale-side="bid"></button>
+        </div>
+        <div class="fields">
+          <label>每件卖多少银<input data-bind="sale.price" inputmode="numeric" data-type="count" data-positive placeholder="可改价试算"></label>
+          <label>出售数量<input data-bind="sale.quantity" inputmode="numeric" data-type="count" data-positive></label>
+          <label>成本怎么算<select id="saleBasis"></select></label>
+          <label>这批总成本（银）<input data-bind="sale.cost" inputmode="decimal" data-type="money" placeholder="可直接改总价"></label>
+        </div>
+        <p class="hint" id="saleDepth"></p>
+        <details id="saleAdvanced">
+          <summary>修改商品、品级或回收价</summary>
+          <div class="stack">
+            <div class="product-fields">
+              <label>商品名称<input data-bind="sale.name" maxlength="50" placeholder="如铜锭"></label>
+              <label>品级<select data-bind="sale.rarity" data-grade-select></select></label>
+            </div>
+            <label>商人回收单价（银）<input data-bind="sale.merchant" inputmode="decimal" data-type="money" placeholder="未知时可补填"></label>
+          </div>
+        </details>
+      </article>
+      <article class="card pad results stack" data-calculator hidden>
+        <div class="line"><h2>税后净利润</h2><strong class="big" id="profit"></strong></div>
+        <div class="metrics">
+          <div><span>保本单价</span><strong id="breakEven"></strong></div>
+          <div><span>单件净利</span><strong id="unitProfit"></strong></div>
+          <div><span>成本回报率</span><strong id="roi"></strong></div>
+        </div>
+        <div class="line divided"><span>成交总额</span><strong id="gross"></strong></div>
+        <div class="line"><span>卖方税（3%）</span><strong id="tax"></strong></div>
+        <div class="line"><span>税后实收</span><strong id="net"></strong></div>
+        <div class="line divided"><span id="merchantLabel">商人每件回收</span><strong id="merchantUnit"></strong></div>
+        <div class="line"><span>整批卖给商人</span><strong id="merchantTotal"></strong></div>
+        <div class="line"><span>走市场多赚</span><strong id="vsMerchant"></strong></div>
+        <p class="hint" id="saleHint"></p>
+      </article>
+    </section>
+    <section role="tabpanel" id="worthPane" aria-labelledby="tab-worth" hidden>
+      <article class="card">
+        <div class="scenery balance">
+          <span class="eyebrow">已知身家 · 银币</span>
+          <h2 id="worthTotal">—</h2>
+          <p id="worthSummary">等待读取当前角色的库存</p>
+        </div>
+        <div class="pad stack">
+          <div class="segmented" role="group" aria-label="库存估值方式">
+            <button data-worth-side="bid" aria-pressed="true">右一估值</button>
+            <button data-worth-side="ask" aria-pressed="false">左一挂售</button>
+            <button data-worth-side="merchant" aria-pressed="false">商人回收</button>
+          </div>
+          <div class="metrics">
+            <div><span>银币余额</span><strong id="worthSilver"></strong></div>
+            <div><span>物品估值</span><strong id="worthGoods"></strong></div>
+            <div><span>缺价种类</span><strong id="worthMissing"></strong></div>
+          </div>
+          <div class="line divided"><span>右一已知深度内可卖</span><strong id="worthLiquid"></strong></div>
+          <p class="hint" id="worthHint"></p>
+        </div>
+      </article>
+      <article class="card pad stack">
+        <div class="heading"><h2>本次库存快照</h2><button class="link" id="clearInventory">清空快照</button></div>
+        <div class="stock-sources" id="stockSources"></div>
+        <p class="hint" id="stockHint"></p>
+      </article>
+      <article class="card pad stack">
+        <div class="heading"><h2>物品明细</h2><button class="link" data-goto="sale" id="toBook">查看行情</button></div>
+        <input id="stockSearch" type="search" aria-label="搜索库存" placeholder="搜索物品、品级或存放处" maxlength="60">
+        <div id="stockRows"></div>
+        <button class="dashed" id="stockMore" hidden>显示更多</button>
+      </article>
+    </section>
+    <section role="tabpanel" id="rankPane" aria-labelledby="tab-rank" hidden>
+      <article class="card pad source stack">
+        <div class="heading"><h2>收益对比</h2><small id="rankCount"></small></div>
+        <div class="segmented" role="group" aria-label="比较指标">
+          <button data-rank-mode="profit" aria-pressed="true">最赚钱</button>
+          <button data-rank-mode="upgrade" aria-pressed="false">最省钱升级</button>
+        </div>
+        <div class="fields">
+          <label>对比范围<select id="rankScope"><option value="eligible">等级可做</option><option value="ready">现料够做</option><option value="picks">我的自选</option></select></label>
+          <label>技能<select id="rankSkill"></select></label>
+          <label>产物卖给谁<select id="sellSide"><option value="bid">右一 · 即卖</option><option value="ask">左一 · 挂售</option><option value="merchant">商人回收</option></select></label>
+          <label id="levelGoal" hidden>升到几级<input id="targetLevel" data-type="count" data-positive inputmode="numeric" placeholder="默认下一级"></label>
+          <label id="xpGoal" hidden>还需经验<input id="targetXP" data-type="decimal" data-positive inputmode="decimal" placeholder="如 1000"></label>
+        </div>
+        <p id="rankProgress" class="hint" hidden></p>
+        <p class="hint" id="rankHint"></p>
+        <div class="actions" id="rankLinks">
+          <button class="link" id="rankRecipes">去合成表选配方</button>
+          <button class="link" id="rankMarket">去市场读行情</button>
+        </div>
+        <div id="rankFallback" class="stack small-gap divided" hidden>
+          <button class="compact" id="captureOption"></button>
+          <button class="link" id="rankFillXP" hidden></button>
+        </div>
+      </article>
+      <details id="skillLeaders" class="card pad" hidden open>
+        <summary>各技能最高时薪 · 点选查看</summary>
+        <div id="rankSummary"></div>
+      </details>
+      <div class="stack" id="rankRows"></div>
+      <button class="dashed" id="rankMore" hidden>显示更多</button>
+      <p class="hint">自有材料也按左一计价。同种产物合并扣 3% 卖方税，商人不扣税。按当前速度、普通产物和一档价估算，不计往返、补给、额外掉落或升级后新配方。手填方案按每批结算。</p>
+    </section>
+    <section role="tabpanel" id="adventurePane" aria-labelledby="tab-adventure" hidden>
+      <div class="segmented" id="adventureNav" role="group" aria-label="冒险工具">
+        <button data-adventure="route" aria-pressed="true">顺路</button>
+        <button data-adventure="gift" aria-pressed="false">送礼</button>
+        <button data-adventure="quest" aria-pressed="false">委托</button>
+        <button data-adventure="fight" aria-pressed="false">出战</button>
+        <button data-adventure="book" aria-pressed="false">刷书</button>
+      </div>
+      <article id="adventureTools" class="card pad stack small-gap">
+        <div class="heading"><h2 id="adventureTitle"></h2><small class="gold" id="adventureCount"></small></div>
+        <div class="fields" id="adventureFilter">
+          <input type="search" id="adventureSearch" aria-label="筛选冒险目标" maxlength="50">
+          <select id="adventureChoice" aria-label="选择冒险目标"></select>
+        </div>
+        <div class="fields" id="giftFilters" hidden>
+          <select aria-label="送礼策略" id="giftMode"><option value="budget">买礼最省</option><option value="fast">尽快达标</option><option value="stock">库存优先</option></select>
+          <select aria-label="好感目标" id="giftTarget"><option value="">下一门槛</option><option value="20">相识 · 15</option><option value="60">友好 · 40</option><option value="120">亲近 · 60</option><option value="150">缘分 · 75</option><option value="180">满好感 · 90</option></select>
+        </div>
+        <div class="segmented" id="questFilters" role="group" aria-label="按奖励找委托" hidden>
+          <button data-reward="all" aria-pressed="true">全部</button><button data-reward="speed">永久加速</button><button data-reward="recipe">配方</button><button data-reward="item">物品</button>
+        </div>
+        <label class="switch" id="wageFilter" hidden>计入这段时间本可赚的银币<input id="bookWage" type="checkbox" role="switch" checked></label>
+        <p class="hint" id="adventureHint"></p>
+      </article>
+      <div id="adventureBody" class="stack"></div>
+    </section>
+  </main>
+  <template id="materialRow">
+    <div class="material stack small-gap">
+      <div class="heading">
+        <input data-field="name" placeholder="材料名称" aria-label="材料名称" maxlength="50">
+        <select data-grade-select aria-label="材料品级"></select>
+        <strong data-short></strong>
+        <button class="icon-button" data-remove aria-label="移除材料" title="移除材料"><svg><use href="#close"/></svg></button>
+      </div>
+      <div class="fields three">
+        <label>已有<input data-field="have" inputmode="numeric" data-type="count"></label>
+        <label>整批所需<input data-field="need" inputmode="numeric" data-type="count" data-positive placeholder="数量"></label>
+        <label>单价<input data-field="price" inputmode="decimal" data-type="money" placeholder="待填"></label>
+      </div>
+      <button class="link" data-material-price hidden></button>
+    </div>
+  </template>
+  <dialog id="picker" aria-labelledby="pickerTitle">
+    <div class="heading"><h2 id="pickerTitle"></h2><button id="pickerClose" class="icon-button" aria-label="关闭选择"><svg><use href="#close"/></svg></button></div>
+    <input type="search" id="pickerSearch" placeholder="输入名称或技能" aria-label="搜索项目或物品" maxlength="60" autofocus>
+    <div id="pickerList">
+      <div id="pickerRows"></div>
+      <button class="dashed" id="pickerMore" hidden>显示更多</button>
+    </div>
+  </dialog>
+  <dialog id="guide" aria-labelledby="guideTitle">
+    <div class="heading"><h2 id="guideTitle">使用手札</h2><button id="helpClose" class="icon-button" aria-label="关闭说明" autofocus><svg><use href="#close"/></svg></button></div>
+    <div class="stack">
+      <p>安装后刷新荒野放置，进入角色并使用简体中文。</p>
+      <p><b>挂机</b>　提醒默认关闭。停工或待机持续约 2 秒才提醒，手动暂停不提醒。开启后可发送测试。</p>
+      <p><b>规划</b>　点「选择项目」，选采集或制作，再改目标数量。也可以直接按升到下一级规划。</p>
+      <p><b>市场</b>　油猴版默认后台读取行情，可在市场页关闭。左一是最低卖价，右一是最高收购价，打开商品详情可补充一档量。</p>
+      <p><b>合成表</b>　搜物品并点图标，查看配方与用途。电脑悬停物品按 R 看来源，按 U 看用途。点材料继续追溯，点星标收藏。筛等级段或直接跳页，选好配方就能试算、规划或对比。</p>
+      <p><b>冒险</b>　「顺路」匹配当前工作和队列；「委托」按奖励反查居民；「送礼」比较左一成本或库存机会成本。已接交付优先预留，仓库里的物品要取出才算达标。</p>
+      <p><b>出战与刷书</b>　出战页自动检查装备、命中和四槽补给。战斗中按本页击杀与库存变化估算刷书成本；掉率是概率，不是保底。</p>
+      <p><b>售价试算</b>　点「选物品试算」，切换左一或右一，也可以改售价。总成本可以按配方、买入价或手填计算。</p>
+      <p><b>身家</b>　「角色直读」自动统计库存。「画面识别」需打开背包、未筛选的仓库和角色装备页，转移物品后请重新查看。</p>
+      <p><b>对比</b>　「最赚钱」按时薪排序。「最省钱升级」选技能和目标等级，看做到升级要花多少银币。缺价不排名。</p>
+      <button id="guideDemo">体验示例</button>
+      <a href="https://cn.wildreachidle.com/legal/zh-Hans/rules.html" target="_blank" rel="noreferrer">查看官方游戏规则<svg><use href="#out"/></svg></a>
+    </div>
+  </dialog>
+  <dialog id="clearDialog" aria-labelledby="clearTitle">
+    <div class="stack">
+      <h2 id="clearTitle">确认清空？</h2>
+      <p id="clearMessage"></p>
+      <div class="actions"><button id="cancelClear" autofocus>取消</button><button id="confirmClear" class="primary">确认清空</button></div>
+    </div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

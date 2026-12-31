@@ -1,0 +1,79 @@
+:host {
+  --bg: var(--ui-window, #291f28);
+  --card: var(--ui-block, #32252e);
+  --field: var(--ui-input, #1c141b);
+  --line: var(--ui-border, #59463f);
+  --ink: var(--ui-text, #f5e1c6);
+  --muted: var(--ui-text-soft, #c3ae98);
+  --gold: var(--ui-accent, #ddb96d);
+  --mint: var(--up, #b0e888);
+  --red: var(--bad-on-wood, #ff9876);
+  --wood: var(--ui-btn, #503c32);
+  --panel-width: min(522px, 100vw - var(--safe-left) - var(--safe-right));
+  font-family: Cubic11, "Microsoft YaHei UI", "PingFang SC", sans-serif;
+}
+:host([data-variant="native"]) #wr-panel {
+  right: auto;
+  top: calc(var(--wr-y) + var(--safe-top) + max(0px, (var(--free-space) - 800px) / 2));
+  left: calc(var(--safe-left) + (100vw - var(--safe-left) - var(--safe-right) - var(--panel-width)) / 2);
+  max-height: 800px;
+  border: 2px solid var(--line);
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px #190f18, 0 5px 0 #170d14a8, 0 12px 50px #10091275;
+  scrollbar-color: var(--wood) var(--field);
+}
+:host([data-variant="native"]) #wr-panel[data-wr-aligned] {
+  --panel-width: var(--board-width);
+  top: var(--board-top);
+  left: var(--board-left);
+  height: var(--board-height);
+  max-height: none;
+  box-shadow: inset 0 0 0 1px #190f18;
+}
+#wr-launcher { background: var(--card); border: 2px solid var(--wood); border-radius: 4px; }
+#wr-panel main { max-width: 1040px; margin-inline: auto; container: pages / inline-size; }
+#wr-panel .bar { background: var(--card); padding-block: 4px; border-bottom: 1px solid var(--line); }
+#wr-panel h1 { color: var(--gold); font-size: 17px; }
+#wr-panel #collapse { color: var(--gold); }
+#wr-panel nav { background: var(--field); padding: 0; gap: 0; }
+#wr-panel nav button { min-height: 46px; flex-direction: row; gap: 6px; border-radius: 0; }
+#wr-panel nav button + button { border-left: 1px solid var(--line); }
+#wr-panel nav button[aria-selected="true"] { background: var(--wood); color: var(--ink); }
+#wr-panel[data-wr-narrow] nav svg { display: none; }
+.card, .segmented, .stock-sources > div, .empty-note, dialog, #toast, button, .button,
+input:not([type="checkbox"]), select { border-radius: 2px; box-shadow: none; }
+.card, .switch + .switch, input:not([type="checkbox"]), select { border-color: var(--line); }
+.stack, section { gap: 10px; }
+.stack.small-gap, .source { gap: 6px; }
+.source, .rank-card.winner, .results {
+  background: var(--card);
+  border-color: var(--wood);
+  box-shadow: inset 3px 0 var(--gold);
+}
+button:not(.link, .icon-button, .shortcut, .primary, .choice, .leader, .offer, .item-tile, .atlas-related, .journal-tag, .route-alert, nav button, .segmented button, .price-row button) {
+  background: var(--wood);
+  color: var(--ink);
+  border-color: var(--line);
+  box-shadow: inset 0 1px #ffffff15, inset 0 -2px #170f1880;
+}
+button:not(.primary, :disabled):hover { background-color: var(--wood); filter: brightness(1.12); }
+.primary { color: #271822; background: var(--gold); border-color: var(--gold); }
+.segmented [aria-pressed="true"] { background: var(--wood); color: var(--ink); }
+#wr-panel .pick-button[aria-pressed="true"], #wr-panel #salePrices [aria-pressed="true"] { color: var(--mint); border-color: currentColor; }
+.scenery { min-height: 96px; border-top: 2px solid var(--wood); }
+.scenery h2, .scenery .eyebrow { color: #ffe3b3; }
+progress { border-radius: 1px; }
+progress::-moz-progress-bar { background: var(--mint); }
+@container pages (min-width: 680px) {
+  section { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+  #watchPane > :is(#welcome, #overview), #planPane .source, #recipeCard, #batchEditor,
+  #salePane > :is(.source, .segmented, #bookCard), #worthPane > :last-child, #rankRows { grid-column: 1 / -1; }
+  #rankRows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+  #adventurePane > *, #routeAlert { grid-column: 1 / -1; }
+  #adventureBody { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #adventureBody > :not(article), #adventureBody > :only-child { grid-column: 1 / -1; }
+  #rankPane > .hint, #rankMore, #rankRows .empty-note, #recipeRows .empty-note,
+  #rankPane:has(#skillLeaders[hidden]) > .source { grid-column: 1 / -1; }
+  #rankPane:has(#skillLeaders[hidden]) .fields { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); --rank-price-column: auto; }
+  .scenery { padding-block: 12px; }
+}
