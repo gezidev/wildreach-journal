@@ -55,6 +55,21 @@ strong { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellips
 [data-tone="warn"] strong { color: var(--bad-on-wood, #ff9c79); }
 :host([data-location="hud"]) div { border: 1px solid var(--wr-line); }
 :host([data-location="hud"]) button { padding-inline: 6px; }
+:host([data-location="tabs"]) {
+  flex: 1 1 0;
+  max-width: 76px;
+  min-width: 44px;
+  align-self: center;
+}
+:host([data-location="tabs"]) div { background: transparent; border: none; }
+:host([data-location="tabs"]) .home {
+  width: 100%;
+  min-height: 44px;
+  padding-inline: 0;
+  background: transparent;
+}
+:host([data-location="bank"]) div { border-top: 1px solid var(--wr-line); border-bottom: none; }
+:host([data-location="bank"]) .metric:first-child { flex-grow: 1.5; }
 @media (pointer: coarse) {
   button { min-height: 44px; }
 }
@@ -68,6 +83,9 @@ strong { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellips
   .home img { display: none; }
   .home, .more { padding-inline: 7px; min-width: 44px; }
   .more::after { display: none; }
+}
+@container strip (min-width: 64px) {
+  :host([data-location="tabs"]) .home img { display: block; }
 }
 @container strip (max-width: 190px) {
   :host([data-location="hud"]) .home + .metric { display: none; }

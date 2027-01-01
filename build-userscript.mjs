@@ -35,7 +35,7 @@ const metadata = `// ==UserScript==
 // @grant        GM_notification
 // ==/UserScript==`;
 
-const core = ["calculations", "economy", "view", "residents", "strategy", "adventure", "recipes", "workshop", "journal", "panel"]
+const core = ["calculations", "economy", "view", "residents", "strategy", "adventure", "recipes", "ranking", "workshop", "journal", "panel"]
   .map(name => inline(`extension/${name}.js`)).join("\n\n");
 
 const args = [html, css, icon, source("userscript/inline.css")].map(value => JSON.stringify(value));

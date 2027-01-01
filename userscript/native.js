@@ -1,15 +1,22 @@
-function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, containEvents }, styles) {
-  const strip = document.createElement("div");
-  strip.id = "wildreach-inline";
-  strip.lang = "zh-CN";
-  const shadow = strip.attachShadow({ mode: "open" });
-  const style = document.createElement("style");
-  style.textContent = styles;
-  const row = document.createElement("div");
-  row.setAttribute("role", "group");
-  row.setAttribute("aria-label", "荒野手札");
-  shadow.append(style, row);
-  containEvents(shadow);
+function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, containEvents, syncEntry }, styles) {
+  function createStrip(id) {
+    const host = document.createElement("div");
+    host.id = id;
+    host.lang = "zh-CN";
+    const shadow = host.attachShadow({ mode: "open" });
+    const style = document.createElement("style");
+    style.textContent = styles;
+    const row = document.createElement("div");
+    row.setAttribute("role", "group");
+    row.setAttribute("aria-label", "荒野手札");
+    shadow.append(style, row);
+    containEvents(shadow);
+    return { host, row };
+  }
+
+  const { host: strip, row } = createStrip("wildreach-inline");
+  const { host: entry, row: entryRow } = createStrip("wildreach-inventory-entry");
+  entry.dataset.location = "tabs";
 
   function control(className) {
     const button = document.createElement("button");
@@ -35,6 +42,10 @@ function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, cont
   let worth;
   let validPrices;
   const observer = typeof ResizeObserver === "function" ? new ResizeObserver(scheduleFit) : null;
+  // 手机端共用标题栏，切换标签时在下一帧绘制前同步入口和底栏。
+  const tabChanges = new MutationObserver(() => syncEntry());
+  let watchedHead;
+  let watchedTarget;
 
   function mount(status, bar) {
     let body;
@@ -43,29 +54,47 @@ function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, cont
       body = Array.from(document.querySelectorAll(".board > .board-body")).reverse().find(visibleGameEntry);
       target = body?.parentElement ?? bar;
     }
-    if (strip.parentElement !== (target ?? null) || (body && strip.nextElementSibling !== body)) {
-      observer?.disconnect();
-      if (target) {
-        strip.dataset.location = body ? "board" : "hud";
-        target.insertBefore(strip, body ?? null);
-        observer?.observe(target);
-      } else {
-        strip.remove();
+    const head = body && target.querySelector(":scope > .board-head-phone");
+    if (head !== watchedHead) {
+      tabChanges.disconnect();
+      watchedHead = head;
+      if (head) {
+        tabChanges.observe(head, { childList: true, subtree: true, attributeFilter: ["aria-selected"] });
+        tabChanges.observe(target, { childList: true });
       }
+    }
+    if (target !== watchedTarget) {
+      observer?.disconnect();
+      if (target) observer?.observe(target);
+      watchedTarget = target;
       scheduleFit();
     }
-    return { body, target };
-  }
-
-  function fit(offset, height) {
-    const bounds = strip.closest(".board")?.getBoundingClientRect();
-    const aligned = bounds && bounds.width >= 300 && bounds.height >= 300 && bounds.left >= 0 &&
-      bounds.right <= window.innerWidth + 1 && bounds.top >= offset - 1 && bounds.bottom <= offset + height + 1;
-    sheet.toggleAttribute("data-wr-aligned", Boolean(aligned));
-    if (!aligned) return;
-    for (const key of ["top", "left", "width", "height"]) {
-      sheet.style.setProperty("--board-" + key, bounds[key] + "px");
+    const lastTab = head?.querySelector('[data-tutorial-target="head-bank"], [data-tutorial-target="head-enhance"]');
+    const title = lastTab?.closest(".board-head-title");
+    const showBank = title && lastTab.matches('[data-tutorial-target="head-bank"][aria-selected="true"]');
+    if (title) {
+      if (entry.parentElement !== title) title.append(entry);
+      if (home.parentElement !== entryRow) entryRow.append(home);
+    } else {
+      entry.remove();
+      if (home.parentElement !== row) row.prepend(home);
     }
+    if (!target || (title && !showBank)) {
+      strip.remove();
+      return;
+    }
+    const location = showBank ? "bank" : body ? "board" : "hud";
+    if (strip.dataset.location !== location) {
+      strip.dataset.location = location;
+    }
+    // 只要求在正文的正确一侧。其他工具也可能插入相邻节点，争抢紧邻位置会让观察器互相触发。
+    const after = location === "bank";
+    const wrongSide = body && Boolean(body.compareDocumentPosition(strip) & Node.DOCUMENT_POSITION_FOLLOWING) !== after;
+    if (strip.parentElement !== target || wrongSide) {
+      if (after) body.after(strip);
+      else target.insertBefore(strip, body ?? null);
+    }
+    return { body, location };
   }
 
   function metric(button, data) {
@@ -108,8 +137,9 @@ function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, cont
 
   function render({ status, book, stock } = {}, changed, bar) {
     if (changed) worth = validPrices = undefined;
-    const { body, target } = mount(status, bar);
-    if (!target) return;
+    const mounted = mount(status, bar);
+    if (!mounted) return;
+    const { body, location } = mounted;
     const { job, market, selection } = status;
     if (body?.querySelector(".market-page, .market-rowlist, .market-item, .market-ticket")) {
       if (market?.loaded && !market.levels) {
@@ -123,7 +153,7 @@ function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, cont
       }
       return;
     }
-    if (body?.querySelector(".bag-page, .bank-page:not(.fwk-page), .gear-sheet")) {
+    if (location === "bank" || body?.querySelector(".bag-page, .bank-page:not(.fwk-page), .gear-sheet")) {
       worth ??= evaluateWorth(stock, book, "bid");
       present(["worth", "右一身家", fmt(worth.total) + " 银", "gold"],
         stock.filtered ? ["worth", "仓库", "筛选中", "warn"] : ["worth", "缺价", worth.missing + " 种", worth.missing ? "warn" : ""],
@@ -156,8 +186,90 @@ function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, cont
   }
 
   return {
-    mounted: () => strip.isConnected,
-    trigger: () => strip.isConnected ? (lastTrigger.hidden || lastTrigger.disabled ? home : lastTrigger) : null,
-    fit, render
+    mounted: () => home.isConnected,
+    trigger: () => home.isConnected ? (!lastTrigger.isConnected || lastTrigger.hidden || lastTrigger.disabled ? home : lastTrigger) : null,
+    render
   };
+}
+
+function createPanelLayout(sheet, scheduleFit, close) {
+  const bar = sheet.querySelector(".bar");
+  const back = document.createElement("button");
+  back.id = "wr-back";
+  back.className = "link";
+  back.textContent = "‹ 返回";
+  back.addEventListener("click", close);
+  bar.prepend(back);
+  const reset = document.createElement("button");
+  reset.className = "link";
+  reset.id = "wr-reset";
+  reset.textContent = "复位";
+  reset.title = "恢复默认大小和位置";
+  bar.querySelector("#helpOpen").before(reset);
+  const grip = document.createElement("div");
+  grip.id = "wr-resize";
+  grip.title = "拖动调整大小";
+  sheet.append(grip);
+
+  let saved = GM_getValue("desktopBounds", null);
+  let drag;
+  const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+  function fit(offset, height) {
+    const rail = Array.from(document.querySelectorAll(".rail-phone")).find(visibleGameEntry);
+    const head = Array.from(document.querySelectorAll(".board-head-phone")).find(visibleGameEntry);
+    const phone = Boolean(head || rail);
+    sheet.toggleAttribute("data-wr-phone", phone);
+    const width = window.innerWidth;
+    let box;
+    if (phone) {
+      const board = head?.closest(".board")?.getBoundingClientRect();
+      const bottom = Math.min(offset + height, board?.bottom ?? Infinity, rail?.getBoundingClientRect().top ?? Infinity);
+      const top = Math.max(offset, board?.top ?? 0);
+      box = { top, left: 0, width, height: Math.max(0, bottom - top) };
+    } else {
+      const w = clamp(saved?.width ?? 780, 380, width - 16);
+      const h = clamp(saved?.height ?? 800, 310, height - 16);
+      box = {
+        width: w, height: h,
+        left: clamp(saved?.left ?? (width - w) / 2, 8, width - w - 8),
+        top: clamp(saved?.top ?? offset + (height - h) / 2, offset + 8, offset + height - h - 8)
+      };
+    }
+    reset.hidden = phone || !saved;
+    for (const [key, value] of Object.entries(box)) sheet.style.setProperty("--board-" + key, value + "px");
+  }
+
+  for (const handle of [bar, grip]) {
+    handle.addEventListener("pointerdown", event => {
+      if (sheet.hasAttribute("data-wr-phone") || !event.isPrimary || event.button !== 0 || event.target.closest("button")) return;
+      const { left, top, width, height } = sheet.getBoundingClientRect();
+      drag = { left, top, width, height, x: event.clientX, y: event.clientY };
+      handle.setPointerCapture(event.pointerId);
+      event.preventDefault();
+    });
+    handle.addEventListener("pointermove", event => {
+      if (!drag || !handle.hasPointerCapture(event.pointerId)) return;
+      const { left, top, width, height, x, y } = drag;
+      const dx = event.clientX - x;
+      const dy = event.clientY - y;
+      saved = handle === bar ? { left: left + dx, top: top + dy, width, height } :
+        { left, top, width: Math.min(width + dx, innerWidth - left - 8), height: Math.min(height + dy, innerHeight - top - 8) };
+      scheduleFit();
+    });
+    handle.addEventListener("lostpointercapture", event => {
+      if (!drag || event.target !== handle) return;
+      drag = null;
+      if (!saved) return;
+      fit(0, innerHeight);
+      const { left, top, width, height } = sheet.getBoundingClientRect();
+      saved = { left, top, width, height };
+      GM_setValue("desktopBounds", saved);
+    });
+  }
+  reset.addEventListener("click", () => {
+    saved = null;
+    GM_setValue("desktopBounds", null);
+    scheduleFit();
+  });
+  return fit;
 }

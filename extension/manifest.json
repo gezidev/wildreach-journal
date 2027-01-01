@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "荒野手札 · 放置助手",
   "short_name": "荒野手札",
-  "version": "1.5.3",
+  "version": "1.6.0",
   "description": "荒野放置的只读侧栏：挂机提醒、市场买卖一档、身家估值、配方成本与升级收益对比。",
   "minimum_chrome_version": "116",
   "permissions": ["sidePanel", "storage"],

@@ -1,7 +1,9 @@
-import { byId, all, fmt, signed, tone, put, toast, duration, validate, element, action, markItem, paintRows, pressGroup, stepSize } from "./view.js";
+import { platform } from "./platform.js";
+import { earnings, rankPrices, checkItems, checkPrices, priceBreakdown, marketSummary } from "./ranking.js";
+import { byId, all, fmt, tone, put, toast, validate, element, action, markItem, paintRows, pressGroup, stepSize } from "./view.js";
 import { createRecipeAtlas } from "./recipes.js";
 import { parseValue, experienceTo } from "./calculations.js";
-import { itemKey, itemTitle, expired, evaluateOption, workOption, optionKey, stockTurns } from "./economy.js";
+import { itemKey, itemTitle, expired, evaluateOption, craftIndex, gatheringIncome, rankExperience, workOption, optionKey, stockTurns } from "./economy.js";
 
 export function workTitle(option) {
   return option.place || (option.products?.length > 1 ? option.products.map(item => item.name).join("、") : option.name);
@@ -44,6 +46,7 @@ function optionButton(title, lines, onClick) {
 
 export function createWorkshop({ data, saveOptions, saveStars, showPane, openRecipes, openAdventure, chooseBatch, chooseSale, choosePlan, transferOption }) {
   let rankMode = "profit";
+  let xpMode = "balanced";
   let rankLimit = stepSize;
   const atlas = createRecipeAtlas({ data, saveStars, openRecipes, chooseBatch, chooseSale, choosePlan, pickButton, openAdventure });
   let pickerLimit = stepSize;
@@ -169,49 +172,69 @@ export function createWorkshop({ data, saveOptions, saveStars, showPane, openRec
     byId("picker").showModal();
   }
 
+  const historyLoads = new WeakMap();
+  const visibleMarkets = typeof IntersectionObserver === "function" && new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting || !entry.target.isConnected) continue;
+      visibleMarkets.unobserve(entry.target);
+      historyLoads.get(entry.target)?.();
+    }
+  }, { rootMargin: "180px" });
+  function onVisible(box, read) {
+    if (!visibleMarkets) return read();
+    historyLoads.set(box, read);
+    visibleMarkets.observe(box);
+  }
+
   function rankRow(result, index) {
-    const { option, value, price, cost, runs, time, missing, notes } = result;
+    const { option, score, price, cost, runs, missing, notes } = result;
     const upgrade = rankMode === "upgrade";
-    const winner = index === 0 && value != null;
+    const winner = index === 0 && score != null;
     const card = element("article", null, "card pad stack rank-card" + (winner ? " winner" : ""));
     const header = element("div", null, "heading");
     const name = option.code ? workTitle(option) : option.activity ? `${option.activity} · ${itemTitle(option)}` : itemTitle(option);
-    header.append(element("h2", name), element("span", value == null ? "未排名" : "第 " + (index + 1) + " 名", "eyebrow"));
+    header.append(element("h2", name), element("span", score == null ? "未排名" : "第 " + (index + 1) + " 名", "eyebrow"));
     card.append(option.products?.length > 1 ? header : markItem(header, option));
     const unit = option.code ? "每次" : option.perHour ? "每小时" : "每批";
     const description = [option.skill, option.output ? `${unit} ${fmt(parseValue(option.output, "count"))} 件` : "",
       option.seconds ? `${fmt(parseValue(option.seconds))} 秒` : "",
       option.experience ? `${fmt(parseValue(option.experience))} 经验` : ""].filter(Boolean).join(" · ");
-    if (description) card.append(element("p", description, "hint"));
-    if (value == null) {
-      const warning = element("p", missing.join("、"), "hint");
-      warning.dataset.tone = "warn";
-      card.append(warning);
-    } else {
-      const line = element("div", null, "line");
-      const label = upgrade ? "升级净花费" : "每小时净利";
-      const amount = element("strong", (upgrade ? fmt(value) : signed(value)) + " 银", "big");
-      amount.dataset.tone = tone(upgrade ? -value : value);
-      line.append(element("span", label), amount);
-      card.append(line);
-      if (option.code) {
-        const period = upgrade ? `${fmt(runs)} 次 · ${duration(time)}` : `${fmt(runs)} 次/时`;
-        card.append(element("p", `${period} · 成本 ${fmt(result.expenses)} · 实收 ${fmt(result.receipts)}`, "hint"));
-        const products = result.sales.map(row => `${row.item.name} × ${fmt(row.quantity)}，单价 ${fmt(row.price)}`);
-        card.append(element("p", products.join("；"), "hint"));
-      } else {
-        const explanation = [`${unit}成本 ${fmt(cost)}`, `售价 ${fmt(price)}`, `保本 ${fmt(result.breakEven)}`];
-        if (upgrade) explanation.push(option.perHour ? duration(time) : `${fmt(runs)} 批 / ${duration(time)}`);
-        card.append(element("p", explanation.join(" · "), "hint"));
-      }
-      if (notes.length) card.append(element("p", notes.join(" · "), "hint gold"));
+    if (upgrade && score != null) {
+      card.append(element("strong", (xpMode === "balanced" ? "综合 " : "实得 ") + fmt(score) + " 经验/分", "rank-score"));
     }
+    if (description) card.append(element("p", description, "hint"));
+    if (result.sales || result.alternate?.sales) {
+      const selected = byId("rankBasis").value;
+      const direct = selected === "direct" ? result : result.alternate;
+      const scratch = selected === "direct" ? result.alternate : result;
+      const sale = { bid: "右一即卖", ask: "左一挂售假设成交", merchant: "商人回收" }[byId("sellSide").value];
+      const heading = element("div", null, "line rank-label");
+      heading.append(element("b", (result.target ? "升级净收益" : "每小时净收益") + " · " + sale), element("small", "点价格看公式"));
+      card.append(heading, priceBreakdown(direct, false, selected === "direct", expanded));
+      if (option.materials.length) card.append(priceBreakdown(scratch, true, selected === "scratch", expanded));
+      const rows = result.sales ?? result.alternate.sales;
+      for (const row of rows) {
+        if (rows.length > 1) card.append(element("b", row.item.name));
+        card.append(marketSummary(row, !backup && onVisible));
+      }
+      if (notes?.length) card.append(element("p", notes.join(" · "), "hint gold"));
+    } else card.append(element("p", missing.join("、"), "hint gold"));
     const actions = element("div", null, "actions");
     if (byId("rankScope").value === "picks") {
       actions.append(action("移除", () => togglePick(option), "link remove-option"));
     } else if (option.code) actions.append(pickButton(option));
+    if (platform.openMarket && !backup) {
+      const items = option.products ?? [option];
+      for (const item of items) {
+        const jump = action(items.length === 1 ? "跳转市场" : item.name + "市场", async () => {
+          jump.disabled = true;
+          try { await platform.openMarket(item); } finally { jump.disabled = false; }
+        }, "link rank-jump");
+        actions.append(jump);
+      }
+    }
     if (option.code) {
-      const turns = upgrade && Number.isSafeInteger(runs) && runs > 0 ? runs : undefined;
+      const turns = result.target && Number.isSafeInteger(runs) && runs > 0 ? runs : undefined;
       if (option.kind === "制作") actions.append(action("看配方", () => chooseBatch(option, turns)));
       if (!option.locked) actions.append(action("规划", () => choosePlan(option, turns)));
     } else {
@@ -238,7 +261,7 @@ export function createWorkshop({ data, saveOptions, saveStars, showPane, openRec
     byId("rankProgress").hidden = !upgrade || !skill;
     if (!upgrade || !skill) return null;
     if (!automatic) {
-      put("rankProgress", "没有读取到本级经验，请填还差多少经验。");
+      put("rankProgress", "未读取到本级经验，默认按一小时计算，可填写还需经验。");
       return parseValue(byId("targetXP").value);
     }
     input.placeholder = level < 200 ? `下一级 · ${level + 1}` : "已满级";
@@ -261,7 +284,7 @@ export function createWorkshop({ data, saveOptions, saveStars, showPane, openRec
         rankLimit = stepSize;
         showPane("rank", true);
       }, "leader");
-      const amount = element("strong", signed(value) + " 银");
+      const amount = element("strong", earnings(value));
       amount.dataset.tone = tone(value);
       button.append(element("b", option.skill), element("span", workTitle(option)), amount);
       return button;
@@ -279,7 +302,39 @@ export function createWorkshop({ data, saveOptions, saveStars, showPane, openRec
     if (canFill) put("rankFillXP", `填入${live.activeSkill.name}升级所需 · ${fmt(live.activeSkill.xp)} 经验`);
   }
 
-  function displayRanks() {
+  const expanded = new Set();
+  const details = new Map();
+  let checking;
+  let delay;
+
+  async function verifyRows(rows, depth) {
+    if (checking || backup || byId("rankPane").hidden || !platform.recipeBook) return;
+    clearTimeout(delay);
+    const request = {};
+    checking = request;
+    const active = () => checking === request && !backup && !byId("rankPane").hidden;
+    const button = byId("rankVerify");
+    button.disabled = true;
+    button.textContent = "核价中…";
+    try {
+      const items = checkItems(rows, depth, stepSize);
+      await checkPrices(items, details, active);
+    } finally {
+      if (checking === request) {
+        checking = null;
+        if (!byId("rankPane").hidden) displayRanks(false);
+      }
+    }
+  }
+
+  function resetRanks() {
+    checking = null;
+    clearTimeout(delay);
+    expanded.clear();
+    details.clear();
+  }
+
+  function displayRanks(automatic = true) {
     const { live, state } = data();
     displayFallback(live);
     const { library } = live;
@@ -295,31 +350,81 @@ export function createWorkshop({ data, saveOptions, saveStars, showPane, openRec
     const target = rankTarget(skill, upgrade, library);
     const candidates = pool.filter(option => !skill || option.skill === skill);
     const side = byId("sellSide").value;
-    const ready = !upgrade || (skill && target);
-    const results = ready ? candidates.map(option => option.code && !byCode.has(option.code)
-      ? { option: { ...option, locked: "项目未加载" }, value: null, missing: ["未读到此项目，请检查角色或配方版本"] }
-      : evaluateOption(option, state.book, side, target)) : [];
+    const balanced = upgrade && xpMode === "balanced";
+    byId("experienceModes").hidden = !upgrade;
+    byId("incomeField").hidden = !balanced;
+    pressGroup("xp-mode", xpMode);
+    const field = byId("rankIncome");
+    const benchmark = balanced ? gatheringIncome(options, state.book) : null;
+    field.placeholder = benchmark ? "采集 " + fmt(benchmark) : "默认 100";
+    const income = balanced ? (field.value.trim() ? parseValue(field.value, "money") : benchmark ?? 100) : null;
+    const byHour = !byId("xpGoal").hidden && !byId("targetXP").value.trim();
+    const ready = !upgrade || (skill && (target || byHour) && (!balanced || income));
+    const depth = rankPrices(state.book, details);
+    const recipes = craftIndex(options);
+    const scratch = byId("rankBasis").value === "scratch";
+    function evaluate(option, index) {
+      const result = evaluateOption(option, depth, side, target, index);
+      return upgrade ? rankExperience(result, income) : { ...result, score: result.value };
+    }
+    const results = ready ? candidates.map(option => {
+      if (option.code && !byCode.has(option.code)) return {
+        option: { ...option, locked: "项目未加载" }, score: null, value: null, missing: ["未读到此项目，请检查角色或配方版本"]
+      };
+      const direct = evaluate(option);
+      const full = option.materials.length ? evaluate(option, recipes) : direct;
+      return scratch ? { ...full, alternate: direct } : { ...direct, alternate: full };
+    }) : [];
+    // 只给可执行的方案排名。待核对项目优先展示已有买卖报价的配方。
+    function pendingOrder(entry) {
+      if (!entry.sales || entry.option.locked) return 4;
+      if (side === "bid" && !entry.sales.every(row => row.quote?.bid)) return 3;
+      if (entry.inputs.some(input => input.price == null)) return 2;
+      if (entry.inputs.some(input => input.available != null && input.available < input.need)) return 1;
+      return 0;
+    }
     results.sort((first, second) => {
-      if (first.value == null || second.value == null) return Number(first.value == null) - Number(second.value == null);
-      return upgrade ? first.value - second.value || first.time - second.time : second.value - first.value;
+      if (first.score == null && second.score == null) return pendingOrder(first) - pendingOrder(second) ||
+        (upgrade ? (second.xpRate ?? 0) - (first.xpRate ?? 0) : 0);
+      if (first.score == null || second.score == null) return Number(first.score == null) - Number(second.score == null);
+      return second.score - first.score || first.time - second.time;
     });
-    const valid = results.filter(result => result.value != null).length;
-    put("rankCount", `${valid} 可比 / ${candidates.length} 项`);
-    const hint = [upgrade ? "固定做同一项目，按成本减实收从低到高排，负数表示赚钱。" : "按每小时净利从高到低排。"];
-    if (scope === "ready") hint.push("现料够做至少一次，后续缺料按左一补。");
-    if (ready && candidates.length > valid) hint.push(`${candidates.length - valid} 项资料不足或未解锁，不排名。`);
-    if (!upgrade && valid && results[0].value <= 0) hint.push("当前可比项目均没有正收益。");
+    const valid = results.filter(result => result.score != null).length;
+    put("rankCount", `${valid} 已排名 / ${candidates.length} 项`);
+    const hint = [!upgrade ? "按每小时净收益从高到低排。" : balanced ?
+      "综合经验/分 = 实得经验 ÷（工作分钟 + 补赚亏损的分钟）。" : "按实得经验/分从高到低排，价格和销量不影响名次。"];
+    if (balanced && !field.value.trim()) hint.push(benchmark ? "赚银速度取可做采集卖商人的最高值，可改填。" : "无采集数据，暂按 100 银/分，可改填。");
+    if (balanced && !income) hint.push("请填写大于 0 的赚银速度。");
+    if (side === "bid") hint.push("仅算右一能收的数量，余货不计收入。");
+    if (side === "ask") hint.push("假设全部挂售成交，不能保证即卖。");
+    if (scope === "ready") hint.push("现料至少够做一次。");
+    if (ready && candidates.length > valid && (!upgrade || balanced)) hint.push("缺价、数量待核、材料不足或未解锁不排名。");
     put("rankHint", hint.join(""));
+    const verify = byId("rankVerify");
+    const needsCheck = results.filter(entry => entry.value == null && pendingOrder(entry) === 0 &&
+      (entry.inputs.some(input => input.available == null && !input.manual) ||
+        side === "bid" && entry.sales.some(row => row.atBid == null)));
+    verify.hidden = !platform.recipeBook || backup || !results.length || live.sync?.auto === false;
+    verify.textContent = checking ? "核价中…" : needsCheck.length ? "核对下组报价" : "核对当前报价";
+    verify.disabled = Boolean(checking);
+    verify.onclick = () => verifyRows(needsCheck.length ? needsCheck : results, depth);
+    if (!verify.hidden && automatic && !checking) {
+      clearTimeout(delay);
+      delay = setTimeout(() => verifyRows(results, depth), 400);
+    }
     displayLeaders(results, !upgrade && !skill);
     let empty = picks ? "还没有自选。去合成表点「＋对比」，或从最赚钱排行添加。" : !options.length
       ? "尚未加载角色项目。油猴版进入角色后会自动列出，也可查看自选。" : "没有符合条件的项目，请换个范围或技能。";
     if (upgrade && pool.length && !skill) empty = "请选择有技能名称的方案。";
-    else if (upgrade && candidates.length && !target) empty = "请核对升级目标。";
+    else if (balanced && !income) empty = "请输入有效的赚银速度，或留空使用默认值。";
+    else if (upgrade && candidates.length && !target && !byHour) empty = "请核对升级目标。";
+    if (visibleMarkets) visibleMarkets.disconnect();
     paintRows("rank", results, rankLimit, rankRow, empty);
   }
 
   function show() {
     atlas.show();
+    if (byId("rankPane").hidden) { checking = null; clearTimeout(delay); }
     if (!byId("rankPane").hidden) displayRanks();
   }
 
@@ -338,22 +443,26 @@ export function createWorkshop({ data, saveOptions, saveStars, showPane, openRec
   }
 
   function preview(active) {
+    resetRanks();
     atlas.preview(active);
-    const fields = ["rankScope", "rankSkill", "targetLevel", "targetXP", "sellSide", "recipeSearch", "recipeScope", "recipeSkill"];
+    const fields = ["rankScope", "rankSkill", "targetLevel", "targetXP", "rankIncome", "rankBasis", "sellSide", "recipeSearch", "recipeScope", "recipeSkill"];
     if (active) {
       const skills = ["rankSkill", "recipeSkill"].map(id => [id, Array.from(byId(id).options)]);
-      backup = { rankMode, goalSkill, skills, values: Object.fromEntries(fields.map(id => [id, byId(id).value])) };
+      backup = { rankMode, xpMode, goalSkill, skills, values: Object.fromEntries(fields.map(id => [id, byId(id).value])) };
       rankMode = "profit";
+      xpMode = "balanced";
       goalSkill = undefined;
       byId("rankScope").value = byId("recipeScope").value = "eligible";
+      byId("rankBasis").value = "direct";
       byId("sellSide").value = "bid";
-      for (const id of ["rankSkill", "targetLevel", "targetXP", "recipeSearch", "recipeSkill"]) byId(id).value = "";
+      for (const id of ["rankSkill", "targetLevel", "targetXP", "rankIncome", "recipeSearch", "recipeSkill"]) byId(id).value = "";
     } else {
-      ({ rankMode, goalSkill } = backup);
+      ({ rankMode, xpMode, goalSkill } = backup);
       for (const [id, options] of backup.skills) byId(id).replaceChildren(...options);
       for (const id of fields) byId(id).value = backup.values[id];
       backup = null;
     }
+    validate(byId("rankIncome"));
     validate(byId("targetLevel"));
     validate(byId("targetXP"));
     rankLimit = stepSize;
@@ -361,14 +470,23 @@ export function createWorkshop({ data, saveOptions, saveStars, showPane, openRec
 
   function start() {
     for (const button of all("[data-rank-mode]")) button.addEventListener("click", () => {
+      checking = null;
+      clearTimeout(delay);
       rankMode = button.dataset.rankMode;
       rankLimit = stepSize;
       if (rankMode === "profit") byId("rankSkill").value = "";
       displayRanks();
     });
+    for (const button of all("[data-xp-mode]")) button.addEventListener("click", () => {
+      xpMode = button.dataset.xpMode;
+      rankLimit = stepSize;
+      displayRanks();
+    });
     atlas.start();
-    for (const id of ["rankSkill", "sellSide", "rankScope", "targetLevel", "targetXP"]) {
-      byId(id).addEventListener(id.startsWith("target") ? "input" : "change", event => {
+    for (const id of ["rankSkill", "rankBasis", "sellSide", "rankScope", "targetLevel", "targetXP", "rankIncome"]) {
+      byId(id).addEventListener(id.startsWith("target") || id === "rankIncome" ? "input" : "change", event => {
+        checking = null;
+        clearTimeout(delay);
         validate(event.target);
         if (id === "rankScope" && rankMode === "profit") byId("rankSkill").value = "";
         rankLimit = stepSize;
@@ -403,5 +521,5 @@ export function createWorkshop({ data, saveOptions, saveStars, showPane, openRec
     });
   }
 
-  return { start, show, observe, add, isPicked, togglePick, viewPicks, preview, inspect: atlas.inspect, reset: atlas.reset };
+  return { start, show, observe, add, isPicked, togglePick, viewPicks, preview, inspect: atlas.inspect, reset() { resetRanks(); atlas.reset(); } };
 }

@@ -87,6 +87,49 @@ function visibleGameEntry(node) {
     rect.top < window.innerHeight && rect.left < window.innerWidth && getComputedStyle(node).visibility === "visible";
 }
 
+async function jumpToMarket(item, id) {
+  const visible = selector => Array.from(document.querySelectorAll(selector)).find(visibleGameEntry);
+  const market = () => visible(".board .market-page");
+  const waitFor = async read => {
+    for (let i = 0; i < 40; i++) {
+      const node = read();
+      if (node) return node;
+      await new Promise(done => setTimeout(done, 50));
+    }
+  };
+  if (!market()) {
+    const entry = Array.from(document.querySelectorAll('button[data-tutorial-target="rail-market"]'))
+      .find(button => button.getClientRects().length && !button.closest('[hidden], [inert], [data-goo-ghost]'));
+    if (!entry || entry.disabled) return false;
+    entry.click();
+  }
+  const page = await waitFor(market);
+  if (!page) return false;
+  const board = page.closest(".board");
+  const grade = Number(item.rarity?.slice(-1) || 0);
+  const level = item.enhance ?? 0;
+  const current = gameChildren(page.querySelector(".market-body")).find(child => child?.props?.item)?.props;
+  if (id && current?.item === id && current.rarity === grade && (current.enhance ?? 0) === level) return true;
+  if (!page.querySelector(".market-list")) {
+    const back = board.querySelector('.market-tabs [data-tab="catalog"], .board-head-phone .board-back');
+    if (!back || page.querySelector(".market-ticket")) return false;
+    back.click();
+  }
+  const list = await waitFor(() => market()?.querySelector(".market-list"));
+  if (!list) return false;
+  const choices = gameChildren(list.closest(".market-body")).find(child => typeof child?.props?.onPick === "function")?.props;
+  const cell = Array.from(list.querySelectorAll("button.market-cell")).find(button => button.getAttribute("aria-label") === item.name);
+  if (id && choices && (cell || choices.listings?.some(row => row.item === id))) {
+    choices.onPick(id, grade, level);
+  } else if (cell && !level) {
+    cell.click();
+    if (grade) (await waitFor(() => market()?.querySelector(`.rarity-pick [data-rarity="${grade}"]`)))?.click();
+  } else {
+    return false;
+  }
+  return Boolean(await waitFor(() => market()?.querySelector(".market-summary .item-name")?.textContent.trim() === item.name));
+}
+
 function createUserscriptPanel(html, styles, icon, inlineStyles) {
   const host = document.createElement("div");
   host.id = "wildreach-journal";
@@ -116,7 +159,8 @@ function createUserscriptPanel(html, styles, icon, inlineStyles) {
   let navigate = () => {};
   let frame;
   const viewport = window.visualViewport;
-  const embedded = createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, containEvents }, inlineStyles);
+  const embedded = createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, containEvents, syncEntry }, inlineStyles);
+  const fitLayout = createPanelLayout(sheet, scheduleFit, () => setOpen(false));
   let inlineState;
   let workBar;
   const workChanges = new MutationObserver(() => syncEntry());
@@ -143,7 +187,7 @@ function createUserscriptPanel(html, styles, icon, inlineStyles) {
     host.style.setProperty("--wr-y", offset + "px");
     if (anchor != null) launcher.style.setProperty("--anchor", offset + height * anchor + "px");
     if (sheet.hidden) return;
-    embedded.fit(offset, height);
+    fitLayout(offset, height);
     const bounds = sheet.getBoundingClientRect();
     sheet.toggleAttribute("data-wr-short", bounds.height < 420);
     sheet.toggleAttribute("data-wr-tiny", bounds.height < 260);
@@ -212,6 +256,12 @@ function createUserscriptPanel(html, styles, icon, inlineStyles) {
     if (!dragged || !event.detail) openPanel();
   });
   collapse.addEventListener("click", () => setOpen(false));
+  // 捕获阶段收起，不拦截本次点击，也不将焦点抢回手札入口。
+  function dismissOutside(event) {
+    if (!sheet.hidden && !event.composedPath().includes(host)) setOpen(false, false);
+  }
+  window.addEventListener("pointerdown", dismissOutside, true);
+  window.addEventListener("click", dismissOutside, true);
   if (typeof GM_registerMenuCommand === "function") {
     GM_registerMenuCommand("展开 / 收起荒野手札", () => sheet.hidden ? openPanel() : setOpen(false));
   }
@@ -302,6 +352,24 @@ function createUserscriptPanel(html, styles, icon, inlineStyles) {
       }
     },
     read: reader.snapshot,
+    recipeBook(item) {
+      if (sheet.hidden) return;
+      return gameData.recipeBook(library?.byName.get(item.name)?.id, Number(item.rarity?.slice(-1) || 0), item.enhance ?? 0);
+    },
+    rankHistory(item) {
+      if (sheet.hidden) return;
+      return gameData.rankHistory(library?.byName.get(item.name)?.id, Number(item.rarity?.slice(-1) || 0), item.enhance ?? 0);
+    },
+    async openMarket(item) {
+      let found = false;
+      try {
+        found = await jumpToMarket(item, library?.byName.get(item.name)?.id);
+      } catch {
+        // 游戏改版后仍保留手札内的试算和返回入口。
+      }
+      if (found) setOpen(false, false);
+      else toast("未定位到该商品，请在游戏市场中搜索「" + item.name + "」");
+    },
     setMarketAuto: gameData.setAuto,
     listen(onAlerts, refresh, openTool) {
       refreshPanel = refresh;

@@ -1,4 +1,4 @@
-import { estimateBatch, estimateSale, merchantIncome, parseValue } from "./calculations.js";
+import { estimateSale, merchantIncome, parseValue } from "./calculations.js";
 
 const gradeNames = ["普通", "优秀", "稀有", "史诗", "传说"];
 export const itemKey = item => JSON.stringify([item.name.trim(), item.rarity || "", Number(item.enhance || 0)]);
@@ -276,135 +276,193 @@ export function makeBatch(option, turns, book, owned) {
   };
 }
 
-function evaluateWork(option, book, side, target) {
-  const missing = [];
-  const notes = new Set();
-  const runs = target ? Math.max(1, Math.ceil(target / option.experience - 1e-9)) : Math.floor(3600 / option.seconds + 1e-9);
-  const time = runs * option.seconds;
-  if (option.locked) missing.push(option.locked);
-  if (!(runs > 0 && Number.isSafeInteger(runs) && time <= Number.MAX_SAFE_INTEGER)) missing.push("有效次数或耗时");
-  const priceOf = (item, direction, quantity, input = false) => {
-    const market = book.lookup(item);
-    if (direction === "merchant") {
-      if (market?.merchantEstimated) notes.add("商人价为估算");
-      if (!(market?.merchantRaw || market?.merchant)) missing.push(itemTitle(item) + (market?.merchantBlocked ? "：商人不收" : "：缺回收价"));
-      return market?.merchantRaw ?? market?.merchant;
-    }
-    const order = market?.[direction];
-    if (!order) {
-      missing.push(itemTitle(item) + (direction === "bid" ? "：缺右一收购价" : "：缺左一卖价"));
-      return null;
-    }
-    if (market.source === "list") notes.add("含未分级列表价");
-    if (input || direction === "bid") {
-      const label = input ? "材料" : "产物";
-      const depth = order.quantity ?? order.volume;
-      if (depth != null && depth < quantity) notes.add(label + (order.quantity == null ? "挂单总量不足" : "一档量不足"));
-      else if (order.quantity == null) notes.add(label + "一档量未知");
-    }
-    return order.price;
-  };
-  let cost = option.fee;
-  for (const row of option.materials) {
-    const price = priceOf(row, "ask", runs * row.need, true);
-    cost = price != null && cost != null ? cost + row.need * price : null;
+const rankKey = item => itemKey({ ...item, rarity: item.rarity || "rarity-0" });
+
+export function craftIndex(options) {
+  const recipes = new Map();
+  for (const row of options) {
+    if (row.kind !== "制作" || row.special) continue;
+    const key = rankKey(row);
+    if (!recipes.has(key) || recipes.get(key).locked) recipes.set(key, row);
   }
-  const expenses = cost != null && Number.isSafeInteger(cost * runs) ? cost * runs : null;
+  return recipes;
+}
+
+// 按整批展开，余料在同一计划的其他分支复用，不折算成收入。
+function productionPlan(option, runs, recipes) {
+  const inputs = new Map();
+  const surplus = new Map();
+  const path = new Set();
+  const steps = [];
+  const missing = new Set();
+  let time = 0;
+  let fees = 0;
+  let experience = 0;
+  function craft(row, turns) {
+    const code = rankKey(row);
+    if (path.has(code)) return missing.add(row.name + "配方循环");
+    path.add(code);
+    if (row.locked) missing.add(row.name + " " + row.locked);
+    const fee = toMoney(row.fee);
+    const seconds = parseValue(row.seconds);
+    if (fee == null || !seconds || !Number.isSafeInteger(Math.ceil(turns))) missing.add(row.name + "制作参数无效");
+    fees += Math.round(fee * 100) * turns;
+    time += seconds * turns;
+    if (row === option || (option.skill && row.skill === option.skill)) {
+      experience += (parseValue(row.experience) ?? 0) * turns;
+    }
+    for (const item of row.materials) {
+      const key = rankKey(item);
+      const need = toCount(item.need) * turns;
+      if (!Number.isSafeInteger(need) || need <= 0) {
+        missing.add(item.name + "用量无效");
+        continue;
+      }
+      const recipe = recipes?.get(key);
+      if (!recipe) {
+        const prior = inputs.get(key);
+        inputs.set(key, { item, need: (prior?.need ?? 0) + need });
+        continue;
+      }
+      const remaining = need - (surplus.get(key) ?? 0);
+      const batches = Math.max(0, Math.ceil(remaining / recipe.output));
+      surplus.set(key, batches * recipe.output - remaining);
+      if (batches) craft(recipe, batches);
+    }
+    steps.push({ row, turns, fee, seconds });
+    path.delete(code);
+  }
+  craft(option, runs);
+  return { runs, time, experience, fees, steps, inputs: [...inputs.values()], missing };
+}
+
+function expectedPayment(quantity, payment) {
+  const count = Math.floor(quantity);
+  const low = count ? payment(count) : 0;
+  if (quantity === count) return low;
+  const high = payment(count + 1);
+  return low == null || high == null ? null : low + (high - low) * (quantity - count);
+}
+
+function saleRow(item, quantity, quote, side, fallback) {
+  const bid = quote?.bid;
+  const merchant = quote?.merchantBlocked ? null : quote?.merchantRaw ?? quote?.merchant;
+  const atBid = !bid ? (quote?.source && quote.source !== "merchant" ? 0 : null)
+    : bid.quantity == null ? null : Math.min(quantity, bid.quantity);
+  const marketNet = (price, count) => expectedPayment(count, n => estimateSale({ price, quantity: n }).net);
+  const toVendor = count => expectedPayment(count, n => merchantIncome(merchant, n));
+  const bidNet = atBid == null ? null : marketNet(bid?.price, atBid);
+  const merchantNet = toVendor(quantity);
+  const sameCount = atBid && toVendor(atBid);
+  const advantage = sameCount != null && bidNet != null ? sameCount - bidNet : null;
+  const price = side === "merchant" ? merchant : quote?.[side]?.price ?? (side === "ask" ? fallback : null);
+  const sold = side === "bid" ? atBid : quantity;
+  const net = side === "merchant" ? merchantNet : side === "bid" ? bidNet : marketNet(price, sold);
+  return { item, quote, price, quantity, sold, net, atBid, bidNet, merchantNet, merchant, advantage };
+}
+
+export function evaluateOption(option, book, side, target, recipes) {
+  const output = toCount(option.output);
+  const seconds = parseValue(option.seconds);
+  const xp = parseValue(option.experience);
+  const invalid = reason => ({ option, value: null, missing: [reason], notes: [] });
+  if (!output || !seconds || (target && !xp)) return invalid("缺少产量、耗时或经验");
+  const runs = target ? option.perHour ? target / xp : Math.max(1, Math.ceil(target / xp - 1e-9))
+    : Math.floor(3600 / seconds + 1e-9);
+  if (!(runs > 0 && Number.isSafeInteger(Math.ceil(runs) * output))) return invalid("没有可结算的完整产量");
+  let plan = productionPlan(option, runs, recipes);
+  if (recipes && target && !option.perHour && runs > 1 && plan.experience > xp * runs + 1e-8) {
+    // 同技能的前置制作也给经验。求达到目标所需的最少完整成品批次。
+    let low = 0;
+    let high = runs;
+    while (high - low > 1) {
+      const mid = Math.floor((high + low) / 2);
+      const next = productionPlan(option, mid, recipes);
+      if (next.experience + 1e-8 >= target) {
+        high = mid;
+        plan = next;
+      } else low = mid;
+    }
+  }
+  if (recipes && !target && plan.time > 3600 + 1e-8) {
+    // 半成品要凑整批，不能用平均每件耗时直接折算时薪。
+    let low = 0;
+    let high = runs;
+    while (high - low > 1) {
+      const mid = Math.floor((high + low) / 2);
+      const next = productionPlan(option, mid, recipes);
+      if (next.time <= 3600 + 1e-8) {
+        plan = next;
+        low = mid;
+      } else high = mid;
+    }
+    if (!low) return invalid("含前置制作，一小时做不完一次");
+  }
+  const { time, missing, inputs, experience } = plan;
+  const xpRate = !missing.size && experience > 0 && time > 0 ? experience * 60 / time : null;
+  const units = Math.floor(output * plan.runs);
+  if (!units || !Number.isSafeInteger(Math.ceil(time))) return invalid("有效产量或耗时不足");
+  const notes = new Set();
+  const uncertain = [];
+  let total = plan.fees;
+  for (const input of inputs) {
+    const { item, need } = input;
+    const quote = book.lookup(item);
+    const ask = quote?.ask;
+    const price = ask?.price ?? (!item.autoPrice ? toMoney(item.price) : null);
+    const available = ask?.quantity;
+    Object.assign(input, { price, available, manual: !ask && price != null });
+    if (price == null) missing.add(item.name + "缺左一");
+    else if (!ask) notes.add("含手填材料价");
+    else if (available == null || available < need) {
+      const short = (available ?? ask.volume) < need && (available ?? ask.volume) != null;
+      uncertain.push(item.name + (short ? "左一不足" : "左一量待核"));
+    }
+    if (quote?.source === "list") notes.add("含未分级列表价");
+    total += price == null ? NaN : Math.round(price * 100) * need;
+  }
+  const expenses = Number.isSafeInteger(total) ? total / 100 : null;
   const products = option.products ?? [{ ...option, weight: 1 }];
-  const weights = products.reduce((total, item) => total + item.weight, 0);
-  const mixed = products.length > 1;
-  if (mixed) notes.add("按掉落权重估算");
+  const weight = products.reduce((sum, item) => sum + item.weight, 0);
+  if (products.length > 1) notes.add("多产物按掉落权重估算");
   const sales = products.map(item => {
-    const quantity = runs * option.output * item.weight / weights;
-    const price = priceOf(item, side, quantity);
-    const payout = count => count === 0 ? 0 : side === "merchant" ? merchantIncome(price, count) : estimateSale({ price, quantity: count }).net;
-    const lower = Math.floor(quantity);
-    const upper = Math.ceil(quantity);
-    const low = payout(lower);
-    const high = lower === upper ? low : payout(upper);
-    const net = low == null || high == null ? null : low + (high - low) * (quantity - lower);
-    return { item, price, quantity, net };
+    const quote = book.lookup(item);
+    const row = saleRow(item, units * item.weight / weight, quote, side, toCount(option.salePrice) || null);
+    if (side === "bid" && !row.atBid) missing.add(item.name + (row.atBid === 0 ? "无右一" : "右一数量待核"));
+    if (side === "ask" && !row.price) missing.add(item.name + "缺左一");
+    if (side === "ask" && !quote?.ask && row.price) notes.add("手填挂售价");
+    if (side === "merchant" && !row.merchant) missing.add(item.name + (quote?.merchantBlocked ? "商人不收" : "缺商人价"));
+    if (quote?.source === "list") notes.add("含未分级列表价");
+    return row;
   });
-  const receipts = sales.every(row => row.net != null) ? sales.reduce((total, row) => total + row.net, 0) : null;
-  if (!missing.length && (expenses == null || receipts == null || receipts > Number.MAX_SAFE_INTEGER)) missing.push("可精确计算的金额");
-  const profit = missing.length ? null : receipts - expenses;
-  const netCost = profit != null && target ? -profit : null;
+  const receipts = sales.every(row => row.net != null) ? sales.reduce((sum, row) => sum + row.net, 0) : null;
+  if (!missing.size && (expenses == null || receipts == null || receipts > Number.MAX_SAFE_INTEGER)) missing.add("金额超出计算范围");
+  const profit = expenses == null || receipts == null || receipts > Number.MAX_SAFE_INTEGER ? null : receipts - expenses;
   const hourly = profit == null ? null : target ? profit * 3600 / time : profit;
-  const price = mixed ? null : sales[0].price;
-  const breakEven = mixed ? null : estimateSale({ cost: expenses, quantity: runs * option.output, merchant: book.lookup(option)?.merchant }).breakEven;
+  const value = missing.size || uncertain.length ? null : profit;
   return {
-    option, cost, price, expenses, receipts, sales, profit, runs, time, breakEven, netCost, hourly,
-    value: target ? netCost : hourly, missing, notes: [...notes]
+    option, side, target, value, profit, hourly: value == null ? null : hourly, experience, xpRate, sales, expenses, receipts, units,
+    cost: expenses == null ? null : expenses / plan.runs, price: sales.length === 1 ? sales[0].price : null,
+    time, runs: plan.runs, inputs, steps: plan.steps, fees: plan.fees / 100,
+    missing: [...missing, ...uncertain], notes: [...notes]
   };
 }
 
-export function evaluateOption(option, book, side, target) {
-  if (option.code) return evaluateWork(option, book, side, target);
-  const output = toCount(option.output);
-  const seconds = parseValue(option.seconds);
-  const experience = parseValue(option.experience);
-  const fee = toMoney(option.fee);
-  const missing = [];
-  const notes = new Set();
-  const runs = target && experience ? (option.perHour ? target / experience : Math.ceil(target / experience)) : null;
-  const scale = runs ?? (seconds ? 3600 / seconds : 1);
-  if (!output) missing.push("产量");
-  if (!seconds) missing.push("耗时");
-  if (fee == null) missing.push("制作费");
-  if (target && !experience) missing.push("经验");
-  const product = book.lookup(option);
-  const lookup = (item, direction, quantity, fallback) => {
-    const market = item === option ? product : book.lookup(item);
-    const quote = market?.[direction];
-    const asks = direction === "ask";
-    if (!quote) {
-      const manual = asks && item !== option ? toMoney(fallback) : toCount(fallback) || null;
-      if (manual == null) missing.push(`${itemTitle(item)}${asks ? "左一" : "右一"}`);
-      else notes.add("含手填价");
-      return manual;
-    }
-    if (market.source === "list") notes.add("含未分级列表价");
-    if (item !== option || side === "bid") {
-      if (quote.quantity == null) notes.add("深度未知");
-      else if (quantity * scale > quote.quantity) notes.add("一档量不足");
-    }
-    return quote.price;
-  };
-  const materials = option.materials.map(row => {
-    const need = toCount(row.need);
-    if (!need) missing.push((row.name || "材料") + "用量");
-    const price = lookup(row, "ask", need, row.autoPrice ? null : row.price);
-    return { ...row, price };
-  });
-  const vendor = side === "merchant";
-  const price = vendor ? product?.merchantRaw ?? product?.merchant : lookup(option, side, output, option.salePrice);
-  if (vendor && !price) missing.push(itemTitle(option) + "回收价");
-  if (vendor && product?.merchantEstimated) notes.add("商人价为估算");
-  const cost = estimateBatch({ ...option, materials }).total;
-  const sale = estimateSale({ price: vendor ? null : price, quantity: output, cost, merchant: product?.merchant, merchantRaw: product?.merchantRaw });
-  if (vendor && sale.merchantNet != null && cost != null) sale.profit = sale.merchantNet - cost;
-  if (sale.belowMinimum) notes.add("售价低于挂单下限");
-  if (!missing.length && (cost == null || sale.profit == null)) missing.push("有效金额");
-  const profit = missing.length ? null : sale.profit;
-  let hourly = profit == null ? null : profit * 3600 / seconds;
-  if (hourly != null && (!Number.isFinite(hourly) || Math.abs(hourly) > Number.MAX_SAFE_INTEGER)) hourly = null;
-  let netCost = null;
-  if (profit != null && runs) {
-    if (option.perHour) {
-      const units = Math.floor(output * runs);
-      const revenue = units ? vendor ? merchantIncome(price, units) : estimateSale({ price, quantity: units }).net : 0;
-      if (revenue != null) netCost = -revenue;
-    } else {
-      const costCents = -Math.round(profit * 100) * runs;
-      if (Number.isSafeInteger(costCents)) netCost = costCents / 100;
-    }
+// 用当前可做的采集项目估算稳定的赚银速度，避免引入待核的市场挂单量。
+export function gatheringIncome(options, book) {
+  let best = 0;
+  for (const option of options) {
+    if (option.kind !== "采集" || option.locked) continue;
+    const income = evaluateOption(option, book, "merchant").hourly;
+    if (income > best) best = income;
   }
-  const time = runs && seconds ? runs * seconds : null;
-  if (target && (!Number.isFinite(time) || time > Number.MAX_SAFE_INTEGER)) netCost = null;
-  const value = target ? netCost : hourly;
-  if (!missing.length && value == null) missing.push("可精确计算的金额或用时");
-  return {
-    option, price, cost, profit, hourly, netCost, runs, time, missing, notes: [...notes],
-    value, breakEven: sale.breakEven
-  };
+  return best > 0 ? Math.max(0.01, Math.round(best / 60 * 100) / 100) : null;
+}
+
+export function rankExperience(result, income) {
+  const { xpRate, experience, time, value } = result;
+  const minutes = time / 60;
+  const funding = value == null || !income ? null : Math.max(0, -value) / income;
+  const adjusted = xpRate != null && funding != null ? experience / (minutes + funding) : null;
+  return { ...result, experienceMode: true, income, funding, adjusted, score: income == null ? xpRate ?? null : adjusted };
 }

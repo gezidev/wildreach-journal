@@ -157,7 +157,8 @@ function createWorkLibrary(content, labels, resolve) {
       factors.set(id, { skill, level: known ? level : null, tool, other, experience });
     }
     const quantities = rules.recipeOutputQty !== false;
-    const modern = !(rules.econStep < 2);
+    // 未提供经济阶段的区服直接给出商人基价，不能再打一次折。
+    const modern = rules.econStep >= 2;
     const cap = rules.levelBonusCapLevel ?? 100;
     const additive = rules.speedFormula === "additive";
     const key = JSON.stringify([[...factors.values()], quantities, modern, cap, additive, stacked,

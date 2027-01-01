@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         荒野手札
 // @namespace    urn:wildreach-journal
-// @version      1.5.3
+// @version      1.6.0
 // @description  荒野放置增强：R 查来源、U 查用途、行情试算、身家与升级排行、送礼与顺路委托、出战检查、刷书比价。适配手机。
 // @match        https://cn.wildreachidle.com/*
 // @match        https://wildreachidle.com/*
