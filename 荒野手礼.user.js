@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         荒野手札
 // @namespace    urn:wildreach-journal
-// @version      1.6.0
-// @description  荒野放置增强：R 查来源、U 查用途、行情试算、身家与升级排行、送礼与顺路委托、出战检查、刷书比价。适配手机。
+// @version      1.7.2
+// @description  荒野放置增强：R 查来源、U 查用途、行情与身家、升级与换装排行、工具回本、仓库出售、送礼与委托、公会预算、出战与刷书比价、唱片封面导入。适配手机。
 // @match        https://cn.wildreachidle.com/*
 // @match        https://wildreachidle.com/*
 // @exclude      https://cn.wildreachidle.com/legal/*
@@ -398,6 +398,7 @@ function createWildreachReader(sendAlert, gameData) {
       status.sync = game.sync;
       status.catalog = game.catalog;
       status.library = game.library;
+      status.gear = game.gear;
       status.work = game.work;
       status.adventure = game.adventure;
     }
@@ -418,6 +419,15 @@ function createWildreachReader(sendAlert, gameData) {
 
   return {
     snapshot,
+    cell(slot) {
+      const craft = slot.closest(".craft-cell[data-cell]");
+      const caption = find(craft, ".craft-cell-name[title]")?.title;
+      const listing = find(slot, ".col-item .name") ?? find(slot.closest(".market-summary"), ".market-summary-text .item-name");
+      const value = caption || clean(listing?.textContent) || label(slot).replace(/\s+[\d,，]+$/, "");
+      const item = itemIdentity(value, rarityOf(slot) || rarityOf(listing) || rarityOf(craft), slot);
+      item.rarity ||= "rarity-0";
+      return item.name && item.name !== "未知物品" ? item : null;
+    },
     tooltip(head) {
       const title = find(head, ".tip-name");
       const grade = find(head, ".tip-rarity");
@@ -445,7 +455,6 @@ function createWorkLibrary(content, labels, resolve) {
   const firstRecipe = new Map();
   const discounted = new Set();
   const bossDrops = new Set();
-  const feeRates = [0.772, 1.588, 2.74, 5.47, 9.101, 17.323, 32.9137];
   const mentors = { mining: "stone", herbalism: "mushroom", smithing: "dwarf", cooking: "vole", tailoring: "suman", hunting: "fox", woodworking: "treant" };
   const table = [];
   let previous;
@@ -457,7 +466,7 @@ function createWorkLibrary(content, labels, resolve) {
     if (definition.base && definition.tier) tiers.set(definition.base + "#" + definition.tier, id);
     const item = resolve(id, 0);
     if (!item) continue;
-    const entry = { ...item, id, art: definition.shopOf ?? definition.base ?? id };
+    const entry = { ...item, id, art: definition.shopOf ?? definition.base ?? id, tradable: !(definition.noTrade || definition.bound || definition.shopOf) };
     items.push(entry);
     byId.set(id, entry);
     if (!byName.has(item.name)) byName.set(item.name, entry);
@@ -519,7 +528,8 @@ function createWorkLibrary(content, labels, resolve) {
     if (!firstRecipe.has(recipe.output)) firstRecipe.set(recipe.output, recipe);
     const inputs = Object.entries(recipe.inputs);
     const unusual = recipe.talisman || recipe.upgrade;
-    if (!unusual && !("slot" in definitions[recipe.output]) && !inputs.some(([id]) => bossDrops.has(id))) discounted.add(recipe.output);
+    const yieldEligible = !unusual && !("slot" in definitions[recipe.output]) && !inputs.some(([id]) => bossDrops.has(id));
+    if (yieldEligible) discounted.add(recipe.output);
     const product = resolve(recipe.output, 0);
     const materials = inputs.map(([id, need]) => {
       const item = resolve(id, recipe.inputRarity?.[id] ?? 0);
@@ -541,7 +551,7 @@ function createWorkLibrary(content, labels, resolve) {
     if (!(base > 0 && labor > 0 && Number.isSafeInteger(fee) && fee >= 0)) continue;
     table.push({
       ...product, code: "craft:" + recipe.id, skillId: skill, kind: "制作", level, materials, fee,
-      line: recipe.line, output: recipe.outputQty ?? 1, baseSeconds: base * labor,
+      line: recipe.line, output: recipe.outputQty ?? 1, yieldEligible, baseSeconds: base * labor,
       baseXP: Math.round(base * 3 * (1 + (level - 1) * 1.25 / 74)) * labor
     });
   }
@@ -555,7 +565,7 @@ function createWorkLibrary(content, labels, resolve) {
     if (products.includes(null)) continue;
     table.push({
       ...products[0], code: "gather:" + node.id, skillId: node.skill, kind: "采集", level: node.level,
-      products, place: labels.get("site." + node.id), materials: [], output: 1, fee: 0,
+      products, place: labels.get("site." + node.id), materials: [], output: 1, yieldEligible: true, fee: 0,
       baseSeconds: node.baseMs / 1000, baseXP: node.xp,
       adjustment: node.stock > 0 && node.stepM > 0 ? node.stepM / 2.6 / node.stock : 0
     });
@@ -609,12 +619,12 @@ function createWorkLibrary(content, labels, resolve) {
         if (row.kind === "采集" && stacked?.includes(row.code.slice(7))) continue;
         const { skill, level, tool, other, experience } = factors.get(row.skillId);
         const bonus = Math.max(0, Math.min(level ?? 0, cap) - row.level) * 0.005;
-        const speed = additive ? 1 + bonus + other + tool : (1 + tool) * (1 + bonus + other);
-        const seconds = Math.round((row.baseSeconds / speed - (row.adjustment ?? 0)) * 10) / 10;
+        const speedBase = 1 + bonus + other;
+        const seconds = toolSeconds({ ...row, speedBase, additive }, tool);
         const locked = !level ? "未读取技能" : level < row.level ? "等级不足" : row.line && !unlocked(row.line) ? "羁绊未解锁" : "";
         const output = quantities ? row.output : 1;
         if (!(seconds > 0 && Number.isSafeInteger(output) && output > 0)) continue;
-        options.push({ ...row, skill, locked, output, seconds, experience: row.baseXP * experience });
+        options.push({ ...row, skill, locked, output, seconds, speedBase, additive, experience: row.baseXP * experience });
       }
     }
     formulaKey = key;
@@ -626,11 +636,6 @@ function createWorkLibrary(content, labels, resolve) {
 
 function createCombatReader(content, labels, resolve, enemies, areas) {
   const items = content.items;
-  const armor = {
-    "copper-helm": "melee", "copper-mail": "melee", "copper-boots": "melee",
-    "leather-cap": "ranged", "leather-armor": "ranged", "leather-boots": "ranged",
-    "mage-hat": "magic", "mage-robe": "magic", "cloth-shoes": "magic"
-  };
   const slots = [
     ["hpMeal", "料理", "hp", "over-time"], ["hpPotion", "疗伤药", "hp", "burst"],
     ["mpScroll", "魔力卷轴", "mp", "over-time"], ["mpElixir", "魔力药", "mp", "burst"]
@@ -729,7 +734,7 @@ function createCombatReader(content, labels, resolve, enemies, areas) {
       const adjust = (1 + grade / 100) * (1 + (meta.enhance ?? 0) * (rules.gearEnhanceStep ?? 0.02));
       hit += ((item.hit ?? 0) + (slot === "main" ? weapon?.hit ?? 0 : 0)) * adjust;
       if (["off", "head", "body", "feet", "ring"].includes(slot)) multiplier += item.traits?.[style + "-hit"] ?? 0;
-      if (["head", "body", "feet"].includes(slot) && armor[baseId(id)] && armor[baseId(id)] !== style) {
+      if (rules.armorStylePenalty !== false && gearStyles[baseId(id)] && gearStyles[baseId(id)] !== style) {
         mismatches.push(itemName(id));
       }
     }
@@ -1007,6 +1012,24 @@ function gameChildren(node) {
   return Array.isArray(children) ? children : [children];
 }
 
+function gameMarketNavigation(root) {
+  try {
+    const board = gameChildren(root).flatMap(child => child?.props?.children ?? [])
+      .find(child => typeof child?.props?.onMarket === "function" && "marketFocus" in child.props)?.props;
+    const items = board?.rt?.ctx?.content?.items;
+    if (!items || !board.rt.market || navigator.onLine === false || board.rt.state()?.perks?.ironman) return;
+    return {
+      supports(id) {
+        const item = id && id !== "silver" && Object.hasOwn(items, id) && items[id];
+        return Boolean(item && !item.bound && !item.noTrade && !item.shopOf);
+      },
+      open: id => board.onMarket(id, 0)
+    };
+  } catch {
+    return;
+  }
+}
+
 function dictionaryAsset() {
   const base = location.origin + "/assets/";
   const allowed = url => url.startsWith(base) && /^zh-Hans-[\w-]+\.js$/.test(url.slice(base.length));
@@ -1173,6 +1196,7 @@ function createGameData() {
   let player;
   let libraryContent;
   let readWork;
+  let readGear;
   let readAdventure;
   let generation = 0;
   let catalog;
@@ -1202,7 +1226,7 @@ function createGameData() {
     recipeBooks.clear();
     histories.clear();
     player = runtime;
-    libraryContent = readWork = readAdventure = null;
+    libraryContent = readWork = readGear = readAdventure = null;
     generation++;
     catalog = pending = null;
     seen = new WeakMap();
@@ -1304,7 +1328,7 @@ function createGameData() {
             if (!document.hidden && connection === "ready" && navigator.onLine !== false) mode = readMarket(page, resolve, manual, now);
             const rules = runtime.ctx.rules ?? content.rules ?? {};
             if (libraryContent !== content) {
-              readWork = readAdventure = null;
+              readWork = readGear = readAdventure = null;
               libraryContent = content;
             }
             try {
@@ -1315,6 +1339,12 @@ function createGameData() {
               if (code) result.work = result.library.options.find(option => option.code === code);
             } catch {
               result.library = null;
+            }
+            try {
+              readGear ??= createEquipmentReader(content, labels);
+              result.gear = readGear(state, rules, result.library);
+            } catch {
+              result.gear = null;
             }
             try {
               readAdventure ??= createAdventureReader(content, labels, resolve);
@@ -1357,7 +1387,7 @@ function createGameData() {
           if (!Number.isSafeInteger(row?.price) || row.price <= 0 || !Number.isSafeInteger(row.qty) || row.qty <= 0) continue;
           if (!best || (side === "ask" ? row.price < best.price : row.price > best.price)) {
             best = { price: row.price, quantity: row.qty };
-          }
+          } else if (row.price === best.price) best.quantity += row.qty;
         }
         return best;
       }
@@ -1405,58 +1435,689 @@ function createGameData() {
   };
 }
 
+function createNativePrices(gameData) {
+  let current;
+  return (status, book) => {
+    if (!book) {
+      current = null;
+      return null;
+    }
+    const { page, library } = status;
+    const auto = status.sync?.auto && status.connection === "ready";
+    if (current?.book === book && current.page === page && current.auto === auto && current.catalog === library?.byName) return current;
+    const details = new Map();
+    const watched = new WeakMap();
+    const prices = { lookup: item => rankPrices(book, details).lookup(item) };
+    const session = { book, page, auto, catalog: library?.byName, prices, probe };
+    current = session;
+    function probe(node, items, redraw) {
+      if (!auto || !library || document.hidden) return;
+      const targets = items.filter(item => library.byName.get(item.name)?.tradable).slice(0, 6);
+      const key = targets.map(orderKey).join("|");
+      const previous = watched.get(node);
+      if (previous?.key === key && Date.now() - previous.time < 60000) return;
+      const token = { key, time: Date.now() };
+      watched.set(node, token);
+      if (!targets.length) return;
+      function active() {
+        if (session !== current || watched.get(node) !== token) return false;
+        if (node.isConnected && !document.hidden && !node.closest('[hidden],[aria-hidden="true"],[inert],[data-goo-ghost]') &&
+            node.getClientRects().length > 0) return true;
+        watched.delete(node);
+        return false;
+      }
+      setTimeout(async () => {
+        let changed = false;
+        for (const item of targets) {
+          if (!active()) return;
+          if (prices.lookup(item)?.source === "depth") continue;
+          const entry = library.byName.get(item.name);
+          const value = await gameData.recipeBook(entry.id, Number(item.rarity?.slice(-1) || 0), item.enhance ?? 0);
+          if (!active()) return;
+          if (value?.ask === undefined || value.bid === undefined) continue;
+          details.set(orderKey(item), value);
+          changed = true;
+        }
+        if (changed && active()) redraw();
+      }, 320);
+    }
+    return session;
+  };
+}
+
+function nativeQuoteLines(quote, tradable, comparison, notes) {
+  const lines = [];
+  const gold = "var(--ui-accent,#efc775)";
+  const green = "var(--up,#b0e888)";
+  const red = "var(--bad-on-wood,#ff9876)";
+  const soft = "var(--ui-text-soft,#d3c2b1)";
+  function orderText(order) {
+    return !order ? "暂无" : fmt(order.price) + " 银" + (order.quantity == null ? " · 量待核" : " ×" + fmt(order.quantity));
+  }
+  if (!tradable) lines.push(["不可交易", soft]);
+  else if (!quote || quote.source === "merchant") lines.push(["市场价 · 等待读取行情", gold]);
+  else {
+    lines.push(["最低卖价 " + orderText(quote.ask), gold], ["最高收购价 " + orderText(quote.bid), green]);
+    if (quote.source === "list") lines.push(["列表参考", soft]);
+  }
+  const sale = saleAdvice(quote, 1, tradable);
+  const merchant = quote?.merchantRaw ?? quote?.merchant;
+  const vendor = sale.blocked ? "不收" : sale.vendor == null ? "未知" : (quote.merchantEstimated ? "约 " : "") + fmt(merchant) + " 银";
+  lines.push(["商人 " + vendor, soft]);
+  if (tradable && quote?.bid) {
+    const net = sale.market ?? estimateSale({ price: quote.bid.price, quantity: 1 }).net;
+    const better = sale.vendor == null ? "" : net === sale.vendor ? " · 与商人持平"
+      : " · " + (net > sale.vendor ? "卖收购" : "卖商人") + (quote.merchantEstimated ? "约" : "") + "多 " + fmt(Math.abs(net - sale.vendor)) + " 银";
+    lines.push(["按 1 件 · 收购税后 " + fmt(net) + " 银" + better, gold, true]);
+  }
+  if (comparison?.piece.def.weapon) {
+    const { before, after, reason, percent, different, removed, prior } = comparison;
+    const change = (name, unit = "") => fmt(before[name]) + " → " + fmt(after[name]) + unit;
+    if (Number.isFinite(percent)) {
+      lines.push(["换下" + (prior ? "「" + itemTitle(prior.item) + "」" : "空手") + " · 攻击 " + change("attack") + " · 间隔 " + change("interval", " 秒"), soft, true]);
+      const penalty = before.penalty || after.penalty ? " · 混穿扣 " + before.penalty + "% → " + after.penalty + "%" : "";
+      lines.push(["理论普攻 DPS " + change("dps") + "（" + signed(percent) + "%）" + penalty, percent < 0 ? red : green, true]);
+    }
+    const warnings = [reason, different && "跨流派", removed && "需卸副手"].filter(Boolean);
+    if (warnings.length) lines.push([warnings.join(" · "), red, true]);
+  }
+  for (const note of notes) {
+    lines.push([note, /^(忌送|交付|该物品)/.test(note) ? red : soft, true]);
+  }
+  return lines;
+}
+
+function nativeGiftInfo(person, status, adviser, book) {
+  const { bond, next } = person;
+  const points = bond?.points;
+  const known = Number.isFinite(points);
+  const target = !known ? next?.min ?? 20 : next?.min > points ? next.min : [20, 60, 120, 150, 180].find(mark => mark > points) ?? 180;
+  const context = { state: { book }, live: status, adviser };
+  const { best, choices, talk } = giftChoices(person, target, "cheap", context);
+  const stocked = giftChoices(person, target, "stock", context).choices;
+  const available = new Map();
+  for (const { item, free } of stocked) available.set(item.name, (available.get(item.name) ?? 0) + free);
+  const daily = bond?.gifted == null ? "今日送礼未知" : bond.gifted ? "今日已送" : "今日未送";
+  const talkState = bond?.talked == null ? "聊天未知" : bond.talked ? "已聊" : "未聊";
+  const summary = !known ? "好感未同步" : points >= 180 ? "好感已满" : points < -30 ? "先和解"
+    : talk?.days === 1 && bond.talked === false ? "聊天即可达标"
+    : best ? "省钱选 " + best.item.name + " +" + best.gain : choices.length ? "喜爱礼物" : "送礼详情";
+  const lines = [];
+  if (known) lines.push("好感 " + fmt(person.score) + " · " + talkState + " · 目标 " + bondScore(target));
+  if (next) {
+    const gap = next.min - points;
+    const reason = !known ? "未同步" : next.reason || (!next.active && gap > 0 ? "还差 " + fmt(gap) + " 进度点" : next.status);
+    lines.push("下一委托 · " + next.label + " " + next.name + " · " + reason);
+  } else if (known) lines.push("暂无后续委托");
+  if (known && best?.price && points < 180 && points >= -30 && best.schedule?.count) {
+    const depth = book.lookup(best.item)?.ask?.quantity;
+    lines.push("按每天先聊 · 普通 " + best.item.name + " ×" + best.schedule.count + " ≈ " + fmt(best.cost) + " 银" +
+      (depth == null && best.schedule.count > 1 ? " · 量待核" : ""));
+  }
+  for (const row of choices) {
+    const name = row.item.name;
+    const free = available.get(name) ?? (row.free == null ? "未知" : 0);
+    lines.push(name + " +" + row.gain + " · 可用 " + free + " · " + (row.price ? fmt(row.price) + " 银/件" : "缺价") +
+      (row.short ? " · 量不足" : ""));
+  }
+  if (choices.length) lines.push("可用含各品级，已扣锁定和交付预留；买价按普通卖一。");
+  return { summary: daily + " · " + summary, lines, items: choices.map(row => row.item) };
+}
+
+function createNativeInsights(readCell) {
+  const marketCells = ".market-cell[aria-label], .market-row[aria-label]";
+  const cells = ".craft-cell[data-cell] .slot, " + marketCells + ", .market-summary .slot, .bag-grid .slot[aria-label]";
+  const resident = ".map-pane.map-spot .map-pick";
+  const donation = ".clan-sheet .ib-narrow > .ib-give .ib-give-list ul.ib-mats";
+  const panelMarks = "[data-wr-gifts],[data-wr-budget]";
+  const marker = "[data-wr-grade-mark]," + panelMarks;
+  const ignored = marker + ",.market-price,.col-ask,.col-bid,.col-stock,.col-demand";
+  const marketFlags = value => (value ?? "").split(/\s+/).filter(name =>
+    /^(?:market-cell|market-row|rarity-(?:frame-)?[0-4]|ghost|bag-empty-slot|name|slot-enhance|up|kept|bad-mark)$/.test(name)).join(" ");
+  const badgeLabels = { up: ["↑", "换装有提升"], trade: ["⇄", "换装有取舍"], locked: ["锁", "等级不足"] };
+  const pending = new Set();
+  const waiting = new Set();
+  let context, frame, refreshPanels;
+  const nearby = typeof IntersectionObserver === "function" && new IntersectionObserver(entries => {
+    for (const { target, isIntersecting } of entries) {
+      if (!waiting.has(target)) continue;
+      if (!target.isConnected) forgetCell(target);
+      else if (isIntersecting) pending.add(target);
+      else pending.delete(target);
+    }
+    schedule();
+  }, { rootMargin: "96px 0px" });
+  const style = document.createElement("style");
+  style.textContent = `
+    [data-wr-gear-anchor] {position:relative!important}
+    [data-wr-grade-mark] {position:absolute;top:1px;z-index:2;display:grid;place-items:center;
+      width:1.25em;height:1.25em;border-radius:4px;color:var(--up,#b0e888);background:var(--ui-input,#1c141b);
+      box-shadow:0 0 0 1px currentColor;font:bold clamp(11px,calc(13px * var(--k,1)),14px)/1 sans-serif;
+      pointer-events:none;user-select:none}
+    [data-wr-grade-mark="trade"] {color:var(--ui-accent,#efc775)}
+    [data-wr-grade-mark="locked"] {color:var(--bad-on-wood,#ff9876)}
+    [data-wr-gifts],[data-wr-budget] {display:block;min-width:0;max-width:100%;white-space:normal;
+      overflow-wrap:anywhere;color:var(--ui-text-soft,#d3c2b1);font-size:max(12px,var(--font-s,14px));line-height:1.45}
+    [data-wr-gifts]>summary,li[data-wr-budget] {color:var(--ui-accent,#efc775)}
+    [data-wr-gifts]>summary {display:list-item;cursor:pointer;min-height:32px;padding-block:5px;touch-action:manipulation}
+    [data-wr-gifts]>div {padding:0 0 6px;display:grid;gap:3px}
+    li[data-wr-budget] {grid-column:1/-1;border-bottom:1px solid var(--line,#84553a);padding-bottom:6px}
+    [data-wr-budget] {pointer-events:none}
+    @media(max-width:640px),(pointer:coarse){
+      [data-wr-gifts]>summary{box-sizing:border-box;min-height:44px;padding-block:11px}
+      [data-wr-gifts]>div{max-height:min(35vh,16rem);overflow-y:auto}
+    }
+  `;
+
+  function queueCell(cell) {
+    if (!context.status.gear || !cell.isConnected || pending.has(cell) || waiting.has(cell)) return;
+    if (nearby && cell.matches(marketCells)) {
+      waiting.add(cell);
+      nearby.observe(cell);
+    } else pending.add(cell);
+  }
+
+  function forgetCell(cell) {
+    if (waiting.delete(cell)) nearby.unobserve(cell);
+    pending.delete(cell);
+  }
+
+  function clearCells() {
+    if (nearby) nearby.disconnect();
+    waiting.clear();
+    pending.clear();
+    document.querySelectorAll("[data-wr-grade-mark]").forEach(node => node.remove());
+    document.querySelectorAll("[data-wr-gear-anchor]").forEach(node => delete node.dataset.wrGearAnchor);
+  }
+
+  function prepareCell(cell) {
+    if (!cell.isConnected) return;
+    const anchor = cell.querySelector(".col-item") ?? cell;
+    let badge = anchor.querySelector("[data-wr-grade-mark]");
+    const gear = context.status.gear;
+    const suitable = gear && cell.matches(cells) && !cell.matches(".ghost,.bag-empty-slot") && !cell.querySelector(".up,.bad-mark");
+    const change = suitable && gear.compare(readCell(cell));
+    if (!change?.badge) {
+      if (!badge && anchor.dataset.wrGearAnchor === undefined) return;
+      return () => {
+        badge?.remove();
+        delete anchor.dataset.wrGearAnchor;
+      };
+    }
+    const [glyph, title] = badgeLabels[change.badge];
+    const label = change.reason || title;
+    const start = cell.querySelector(".kept") ? "1px" : "auto";
+    if (badge?.dataset.wrGradeMark === change.badge && badge.getAttribute("aria-label") === label &&
+        badge.style.insetInlineStart === start && badge.textContent === glyph) return;
+    const relative = !badge && getComputedStyle(anchor).position === "static";
+    return () => {
+      if (!badge) {
+        if (relative) anchor.dataset.wrGearAnchor = "";
+        badge = element("span");
+        badge.setAttribute("role", "img");
+      }
+      badge.style.insetInlineStart = start;
+      badge.style.insetInlineEnd = start === "auto" ? "1px" : "auto";
+      badge.dataset.wrGradeMark = change.badge;
+      badge.setAttribute("aria-label", label);
+      if (badge.textContent !== glyph) badge.textContent = glyph;
+      if (!badge.parentElement) anchor.append(badge);
+    };
+  }
+
+  function paintResident(panel) {
+    const name = panel.querySelector(":scope > b")?.textContent.trim();
+    const { status, adviser, market } = context;
+    const person = adviser && [...adviser.residents.values()].find(row => row.name === name);
+    let block = panel.querySelector("[data-wr-gifts]");
+    if (!person) return block?.remove();
+    const data = nativeGiftInfo(person, status, adviser, market.prices);
+    market.probe(panel, data.items, () => paintResident(panel));
+    const key = JSON.stringify([name, data.summary, data.lines]);
+    if (block?.dataset.wrGifts === key) return;
+    if (!block) {
+      block = element("details");
+      panel.append(block);
+    }
+    if (block.dataset.person !== person.id) block.open = false;
+    block.dataset.person = person.id;
+    block.dataset.wrGifts = key;
+    const content = element("div");
+    for (const line of data.lines) content.append(element("div", line));
+    block.replaceChildren(element("summary", data.summary), content);
+  }
+
+  function paintBudget(list) {
+    const { status, market } = context;
+    const rows = gameChildren(list).map(child => child?.props?.row).filter(Boolean);
+    const valid = new Set();
+    const budget = clanBudget(rows, status.library, market.prices, status.job?.silver);
+    function line(parent, value, summary = false) {
+      let node = parent.querySelector(":scope > [data-wr-budget]");
+      if (!node) {
+        node = element(summary ? "li" : "small");
+        node.dataset.wrBudget = "";
+        if (summary) parent.prepend(node);
+        else parent.querySelector(".ib-line").after(node);
+      }
+      valid.add(node);
+      if (node.textContent !== value) node.textContent = value;
+    }
+    const parts = new Map(budget.materials.map(row => [row.id, row]));
+    for (const node of list.querySelectorAll(".ib-mat[data-row]")) {
+      const row = parts.get(node.dataset.row);
+      const body = node.querySelector(".ib-line")?.parentElement;
+      if (!row || !body || !row.owed) continue;
+      const amount = row.id === "silver" ? "余额" : "持有";
+      const buy = row.id === "silver" ? "" : row.amount == null ? " · 缺价"
+        : " · 约 " + fmt(row.amount) + " 银" + (row.short ? " · 卖一不足" : row.pending ? " · 量待核" : "");
+      line(body, "未付 " + fmt(row.owed) + " · " + amount + " " + fmt(row.have) +
+        (row.gap ? " · 缺 " + fmt(row.gap) + buy : " · 已够"));
+    }
+    if (rows.length && budget.materials.length) {
+      const estimate = budget.missing && !budget.total ? "预算待核" : (budget.missing ? "已知预算" : "补齐预算") + " ≈ " + fmt(budget.total) + " 银";
+      const stats = [estimate, budget.cost && "买料 " + fmt(budget.cost), budget.silver && "另缴 " + fmt(budget.silver),
+        budget.missing && budget.missing + " 项缺价", budget.short && budget.short + " 项卖一不足",
+        budget.pending && budget.pending + " 项量待核", budget.deficit && "还差 " + fmt(budget.deficit) + " 银"];
+      line(list, stats.filter(Boolean).join(" · "), true);
+      const missing = budget.materials.filter(row => row.item && row.gap).map(row => row.item);
+      market.probe(list, missing, () => paintBudget(list));
+    }
+    list.querySelectorAll("[data-wr-budget]").forEach(node => { if (!valid.has(node)) node.remove(); });
+  }
+
+  function paintPanels() {
+    document.querySelectorAll(resident).forEach(paintResident);
+    document.querySelectorAll(donation).forEach(paintBudget);
+  }
+
+  function schedule() {
+    if (frame == null && (pending.size || refreshPanels)) frame = requestAnimationFrame(flush);
+  }
+
+  function flush() {
+    frame = null;
+    if (!context) return;
+    const writes = [];
+    const deadline = performance.now() + 4;
+    let remaining = 24;
+    for (const cell of pending) {
+      forgetCell(cell);
+      const write = prepareCell(cell);
+      if (write) writes.push(write);
+      if (--remaining === 0 || performance.now() >= deadline) break;
+    }
+    for (const write of writes) write();
+    if (refreshPanels) paintPanels();
+    refreshPanels = false;
+    schedule();
+  }
+
+  function onlyDecorations(nodes) {
+    for (const node of nodes) if (!node.matches?.(ignored)) return false;
+    return true;
+  }
+
+  const changes = new MutationObserver(records => {
+    if (!context) return;
+    for (const record of records) {
+      const target = record.target.nodeType === Node.ELEMENT_NODE ? record.target : record.target.parentElement;
+      if (!target) continue;
+      if (record.type === "attributes") {
+        const { attributeName, oldValue } = record;
+        if (attributeName === "title" && !target.matches(".craft-cell-name")) continue;
+        if (!target.matches(".slot,.craft-cell-name,.market-cell,.market-row,.name,.item-name,.slot-enhance,.up,.kept,.bad-mark,.map-spot,.ib-mat") &&
+            !(attributeName === "class" && marketFlags(oldValue))) continue;
+        const value = target.getAttribute(attributeName);
+        if (value === oldValue || (attributeName === "class" && target.closest(marketCells) && marketFlags(oldValue) === marketFlags(value))) continue;
+      }
+      if (record.type === "characterData" && !target.matches("b,.slot-enhance,.name,.item-name,.craft-cell-name,.ib-line,.ib-line *")) continue;
+      if (record.type === "childList" && onlyDecorations(record.addedNodes) && onlyDecorations(record.removedNodes)) continue;
+      if (target.closest(ignored)) continue;
+      if (target.closest(".map-pick,.ib-mats")) refreshPanels = true;
+      const cell = target.closest(cells) ?? target.closest(".craft-cell,.market-summary")?.querySelector(".slot") ??
+        (target.matches(".slot,.market-cell,.market-row") && target.querySelector("[data-wr-grade-mark]") ? target : null);
+      if (cell) queueCell(cell);
+      if (record.type !== "childList") continue;
+      for (const node of record.removedNodes) {
+        if (!pending.size && !waiting.size) break;
+        if (node.nodeType !== Node.ELEMENT_NODE || node.isConnected) continue;
+        forgetCell(node);
+        if (node.childElementCount) node.querySelectorAll(".slot,.market-cell,.market-row").forEach(forgetCell);
+      }
+      for (const node of record.addedNodes) {
+        if (node.nodeType !== Node.ELEMENT_NODE || node.matches(marker)) continue;
+        if (node.matches(cells)) {
+          queueCell(node);
+          continue;
+        }
+        if (node.childElementCount) node.querySelectorAll(cells).forEach(queueCell);
+        if (node.matches(".map-pick,.ib-mats") || node.querySelector(".map-pick,.ib-mats")) refreshPanels = true;
+      }
+    }
+    schedule();
+  });
+
+  return (next, changed) => {
+    const prior = context;
+    context = next;
+    if (!next) {
+      changes.disconnect();
+      if (frame != null) cancelAnimationFrame(frame);
+      frame = null;
+      refreshPanels = false;
+      clearCells();
+      style.remove();
+      document.querySelectorAll(panelMarks).forEach(node => node.remove());
+      return;
+    }
+    if (!prior) {
+      document.head.append(style);
+      changes.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true,
+        attributeOldValue: true, attributeFilter: ["aria-label", "title", "class", "data-rarity", "data-row"] });
+    }
+    if (next.status.gear !== prior?.status.gear) {
+      if (next.status.gear) document.querySelectorAll(cells).forEach(queueCell);
+      else clearCells();
+      schedule();
+    }
+    if (changed || prior?.market !== next.market) paintPanels();
+  };
+}
+
+const coverSide = 22;
+const coverEditor = '.rst[data-testid="record-studio"][data-step="cover"] .cve-inside[data-testid="canvas-editor"]';
+
+function coverPalette(editor) {
+  const buttons = Array.from(editor.querySelectorAll('.cve-palette button.cve-swatch[role="radio"]'));
+  const invalid = "无法识别封面的 31 色调色板，请重新打开封面。";
+  if (buttons.length !== 32 || buttons.pop().dataset.clear !== "true") throw new Error(invalid);
+  const palette = [[0, 0, 0, 0]];
+  for (const button of buttons) {
+    const rgb = /^rgb\(\s*(\d+),\s*(\d+),\s*(\d+)\s*\)$/.exec(button.style.backgroundColor);
+    const index = button.getAttribute("aria-label")?.match(/(\d+)\s*$/);
+    if (button.dataset.clear !== "false" || !rgb || (index && Number(index[1]) !== palette.length)) throw new Error(invalid);
+    palette.push([...rgb.slice(1).map(Number), 255]);
+  }
+  return palette;
+}
+
+function coverDraft(editor) {
+  const unavailable = "未识别到 22×22 唱片画板，请重新打开封面或检查油猴权限。";
+  if (!editor?.isConnected || !editor.matches(coverEditor) ||
+      editor.closest('[hidden],[inert],[aria-hidden="true"],[data-goo-ghost]')) throw new Error(unavailable);
+  const canvas = editor.querySelector('canvas.cve-canvas[data-testid="px-canvas"]');
+  if (canvas?.width !== coverSide || canvas.height !== coverSide) throw new Error(unavailable);
+  const busy = "画板正在编辑或保存，请稍后再导入。";
+  if (editor.closest('[aria-busy="true"]') || !editor.querySelector(".cve-templates button.cve-template:enabled")) throw new Error(busy);
+  const page = typeof unsafeWindow === "undefined" ? null : unsafeWindow.document;
+  const match = page && page !== editor.ownerDocument &&
+    Array.from(page.querySelectorAll(coverEditor)).find(candidate => editor.isSameNode(candidate));
+  const node = editor.wrappedJSObject ?? (match || editor);
+  const key = Object.keys(node).find(name => name.startsWith("__reactFiber$"));
+  if (!key || !node[key]) throw new Error(unavailable);
+  const host = node[key];
+  const props = node[key.replace("__reactFiber$", "__reactProps$")];
+  const owner = (props && host.alternate?.memoizedProps === props ? host.alternate : host).return;
+  const options = owner?.memoizedProps;
+  if (options?.size?.w !== coverSide || options.size.h !== coverSide || options.draftKey !== null ||
+      options.mask?.x !== 10.5 || options.mask.y !== 10.5 || options.mask.r !== 9.5 ||
+      typeof options.onChange !== "function") throw new Error(unavailable);
+  let hook = owner.memoizedState;
+  for (let count = 0; hook && count < 40; count++, hook = hook.next) {
+    const model = hook.memoizedState?.[0];
+    if (model?.w !== coverSide || model.h !== coverSide || model.px?.length !== coverSide ** 2 ||
+        typeof model.replace !== "function" || typeof model.committed !== "function" || typeof model.undo !== "function") continue;
+    if (model.drawing !== false) throw new Error(busy);
+    return { editor, model, onChange: options.onChange, original: Array.from(model.committed()), palette: coverPalette(editor) };
+  }
+  throw new Error(unavailable);
+}
+
+function applyCover(draft, pixels) {
+  const current = coverDraft(draft.editor);
+  if (current.model !== draft.model || current.original.some((value, index) => value !== draft.original[index]) ||
+      current.palette.toString() !== draft.palette.toString()) throw new Error("封面或调色板已变化，请重新导入。");
+  if (pixels?.length !== coverSide ** 2 || !pixels.every(value => Number.isInteger(value) && value >= 0 && value < 32) ||
+      !pixels.some(Boolean)) throw new Error("没有有效的封面像素。");
+  if (pixels.every((value, index) => value === current.original[index])) return;
+  const { model, onChange } = current;
+  const next = model.px.slice();
+  for (let index = 0; index < pixels.length; index++) next[index] = pixels[index];
+  model.replace(next);
+  const committed = model.committed();
+  if (pixels.some((value, index) => value !== committed[index])) throw new Error("画板未接受这张图片，请重新打开封面。");
+  try {
+    onChange(committed.slice());
+  } catch {
+    model.undo();
+    throw new Error("草稿同步失败，已撤销这次填入。请重新打开封面。");
+  }
+}
+
+function fitCover(width, height) {
+  const ratio = coverSide / Math.max(width, height);
+  const drawWidth = Math.max(1, Math.round(width * ratio));
+  const drawHeight = Math.max(1, Math.round(height * ratio));
+  return [Math.floor((coverSide - drawWidth) / 2), Math.floor((coverSide - drawHeight) / 2), drawWidth, drawHeight];
+}
+
+function colorCover(data, palette) {
+  const pixels = new Uint8Array(coverSide ** 2);
+  const colors = new Set();
+  for (let index = 0; index < pixels.length; index++) {
+    const offset = index * 4;
+    if (data[offset + 3] >= 128) {
+      let best = Infinity;
+      for (let code = 1; code < palette.length; code++) {
+        const [red, green, blue] = palette[code];
+        const distance = 2 * (red - data[offset]) ** 2 + 4 * (green - data[offset + 1]) ** 2 + 3 * (blue - data[offset + 2]) ** 2;
+        if (distance < best) {
+          best = distance;
+          pixels[index] = code;
+        }
+      }
+      colors.add(pixels[index]);
+    }
+    data.set(palette[pixels[index]], offset);
+  }
+  if (!colors.size) throw new Error("缩放后全是透明像素，请换一张图。");
+  return { pixels, colors: colors.size };
+}
+
+async function readCoverImage(file, palette) {
+  if (!(file.type ? /^image\/(?:png|jpeg|webp)$/.test(file.type) : /\.(png|jpe?g|webp)$/i.test(file.name))) {
+    throw new Error("请选择 PNG、JPG 或 WebP 图片。");
+  }
+  if (file.size > 10 * 1024 * 1024) throw new Error("图片超过 10 MB，请缩小后再试。");
+  const canvas = element("canvas");
+  canvas.width = canvas.height = coverSide;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("当前浏览器无法读取像素。");
+  let bitmap;
+  let width;
+  let height;
+  let url;
+  try {
+    if (typeof createImageBitmap === "function") {
+      bitmap = await createImageBitmap(file);
+    } else {
+      bitmap = new Image();
+      url = URL.createObjectURL(file);
+      bitmap.src = url;
+      await bitmap.decode();
+    }
+    ({ width, height } = bitmap);
+    context.imageSmoothingEnabled = false;
+    context.drawImage(bitmap, ...fitCover(width, height));
+  } catch {
+    throw new Error("无法解码图片，请换一张 PNG、JPG 或 WebP。");
+  } finally {
+    bitmap?.close?.();
+    if (url) URL.revokeObjectURL(url);
+  }
+  const image = context.getImageData(0, 0, coverSide, coverSide);
+  const result = colorCover(image.data, palette);
+  return { ...result, image, width, height };
+}
+
+function createCoverImporter({ host, row }, shadow) {
+  host.dataset.location = "cover";
+  const open = element("button", "导入");
+  open.append(element("span", "像素图"));
+  open.type = "button";
+  open.title = "导入 22×22 像素图";
+  open.setAttribute("aria-label", open.title);
+  open.setAttribute("aria-haspopup", "dialog");
+  row.append(open);
+
+  const dialog = element("dialog");
+  dialog.id = "wr-cover";
+  dialog.setAttribute("aria-label", "导入唱片封面");
+  const input = element("input");
+  input.type = "file";
+  input.accept = "image/png,image/jpeg,image/webp";
+  input.hidden = true;
+  const heading = element("div", null, "heading");
+  heading.append(element("h2", "唱片封面预览"), element("strong", "22 × 22", "gold"));
+  const frame = element("div", null, "cover-frame");
+  const canvas = element("canvas");
+  canvas.width = canvas.height = coverSide;
+  canvas.setAttribute("aria-label", "匹配游戏色板后的封面，圆框外已压暗");
+  frame.append(canvas);
+  const message = element("p");
+  message.setAttribute("role", "status");
+  const hint = element("p", "圆框外的像素也会保留。填入后可撤销，需手动保存。", "hint");
+  const controls = element("div", null, "actions");
+  const cancel = action("取消", () => dialog.close(), "link");
+  const choose = action("换图", () => input.click(), "");
+  const apply = element("button", "填入封面", "primary");
+  controls.append(cancel, choose, apply);
+  dialog.append(input, heading, frame, message, hint, controls);
+  shadow.append(dialog);
+
+  let toolbar;
+  let draft;
+  let selection;
+  function reset() {
+    draft = selection = null;
+    input.value = "";
+    canvas.width = coverSide;
+    if (dialog.open) dialog.close();
+  }
+  function status(text, retry) {
+    frame.hidden = hint.hidden = apply.disabled = true;
+    choose.hidden = apply.hidden = !retry;
+    cancel.textContent = retry ? "取消" : "关闭";
+    message.textContent = text;
+    if (!dialog.open) dialog.showModal();
+  }
+
+  dialog.addEventListener("close", () => {
+    if (!dialog.open) reset();
+  });
+  input.addEventListener("cancel", () => {
+    if (!dialog.open) draft = null;
+  });
+  window.addEventListener("keydown", event => {
+    if (!dialog.open) return;
+    event.stopImmediatePropagation();
+    if (event.key === "Escape") {
+      event.preventDefault();
+      dialog.close();
+    }
+  }, true);
+  open.addEventListener("click", () => {
+    try {
+      draft = coverDraft(toolbar?.closest(".cve-inside"));
+      input.click();
+    } catch (error) {
+      status(error.message, false);
+    }
+  });
+  input.addEventListener("change", async () => {
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file || !draft) return;
+    const request = selection = { draft };
+    status("正在匹配游戏色板…", true);
+    try {
+      const result = await readCoverImage(file, draft.palette);
+      if (selection !== request || !dialog.open) return;
+      canvas.getContext("2d").putImageData(result.image, 0, 0);
+      request.pixels = result.pixels;
+      frame.hidden = hint.hidden = false;
+      const size = result.width === coverSide && result.height === coverSide ? "原尺寸" : result.width + "×" + result.height + " 等比居中";
+      apply.disabled = result.pixels.every((value, index) => value === draft.original[index]);
+      message.textContent = apply.disabled ? "与当前封面相同，无需替换。" :
+        size + " · 使用 " + result.colors + " 色" + (result.pixels.includes(0) ? " · 含透明" : "");
+    } catch (error) {
+      if (selection === request && dialog.open) status(error.message, true);
+    }
+  });
+  apply.addEventListener("click", () => {
+    if (!dialog.open || !selection?.pixels || apply.disabled) return;
+    apply.disabled = true;
+    try {
+      applyCover(selection.draft, selection.pixels);
+      reset();
+    } catch (error) {
+      status(error.message, false);
+    }
+  });
+
+  return () => {
+    const current = Array.from(document.querySelectorAll(coverEditor + " .cve-templates")).find(visibleGameEntry);
+    if (current !== toolbar) {
+      reset();
+      host.remove();
+      toolbar = current;
+    }
+    if (!toolbar) return;
+    open.disabled = Boolean(toolbar.closest('[aria-busy="true"]') || !toolbar.querySelector("button.cve-template:enabled"));
+    if (host.parentElement !== toolbar) toolbar.prepend(host);
+  };
+}
+
 function createQuoteTips(readItem) {
   const selector = ".tip-head.item-head";
   const marker = "[data-wr-quotes]";
-  const formatter = new Intl.NumberFormat("zh-CN");
-  let book;
-  let hasPrices;
-  let hints;
+  let context;
 
   function paint(head) {
     const meta = head.querySelector(".item-head-text .item-head-meta");
-    const item = meta && book && readItem(head);
+    const item = meta && context && readItem(head);
     let strip = head.querySelector(marker);
     if (!item) {
       strip?.remove();
       return;
     }
-    const quote = book.lookup(item);
-    const ask = quote?.ask?.price;
-    const bid = quote?.bid?.price;
-    const notes = hints?.(item) ?? [];
-    const signature = JSON.stringify([item, ask, bid, hasPrices, quote?.source, notes]);
-    if (strip?.dataset.wrQuotes === signature && meta.nextElementSibling === strip) return;
+    const { status, adviser, market } = context;
+    const quote = market.prices.lookup(item);
+    const tradable = status.library?.byName.get(item.name)?.tradable !== false;
+    const comparison = status.gear?.compare(item);
+    const lines = nativeQuoteLines(quote, tradable, comparison, adviser?.hints(item) ?? []);
+    const signature = JSON.stringify([item, lines]);
+    market.probe(head, [item], () => paint(head));
+    if (strip?.dataset.wrQuotes === signature && strip.parentElement === meta.parentElement) return;
     if (!strip) {
       strip = document.createElement("div");
-      strip.style.cssText = "display:flex;flex-wrap:wrap;gap:2px .85em;margin-top:4px;line-height:1.35;font-size:var(--font-s,14px);pointer-events:none;flex-basis:100%";
+      strip.style.cssText = "display:flex;flex-wrap:wrap;gap:2px .8em;margin-top:4px;line-height:1.4;font-size:var(--font-s,14px);" +
+        "pointer-events:none;flex-basis:100%;min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere";
     }
     strip.dataset.wrQuotes = signature;
     strip.replaceChildren();
-    function label(caption, color) {
-      const span = document.createElement("span");
-      span.textContent = caption;
+    for (const [caption, color, full] of lines) {
+      const span = element("span", caption);
       span.style.color = color;
+      if (full) span.style.flexBasis = "100%";
       strip.append(span);
-      return span;
     }
-    const gold = "var(--ui-accent,#efc775)";
-    if (!hasPrices && !ask && !bid) label("市场价 · 在手札「市场」读取行情", gold);
-    else {
-      label("最低卖价 " + (ask ? formatter.format(ask) + " 银" : "暂无"), gold);
-      label("最高收购价 " + (bid ? formatter.format(bid) + " 银" : "暂无"), "var(--up,#b0e888)");
-      if (quote?.source === "list") label("列表参考", gold);
-    }
-    for (const note of notes) {
-      const warning = note.startsWith("忌送") || note.startsWith("交付") || note.startsWith("该物品");
-      const line = label(note, warning ? "var(--bad-on-wood,#ff9876)" : "var(--ui-text-soft,#d3c2b1)");
-      line.style.cssText += ";flex-basis:100%;white-space:normal;overflow-wrap:anywhere;font-size:.9em";
-    }
-    if (meta.nextElementSibling !== strip) meta.after(strip);
+    if (strip.parentElement !== meta.parentElement) meta.after(strip);
   }
 
   const changes = new MutationObserver(records => {
-    if (!book) return;
+    if (!context) return;
     const heads = new Set();
     for (const record of records) {
       const parent = record.target.nodeType === Node.ELEMENT_NODE ? record.target : record.target.parentElement;
@@ -1474,14 +2135,12 @@ function createQuoteTips(readItem) {
     }
     for (const head of heads) if (head.isConnected) paint(head);
   });
-  return (next, readHints, pricesChanged) => {
-    if (!book && next) changes.observe(document.body, {
+  return next => {
+    if (!context && next) changes.observe(document.body, {
       childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["class"]
     });
     if (!next) changes.disconnect();
-    hints = readHints;
-    if (pricesChanged || book !== next) hasPrices = next?.all().some(entry => !expired(entry) && (entry.ask || entry.bid));
-    book = next;
+    context = next;
     document.querySelectorAll(selector).forEach(paint);
   };
 }
@@ -1694,7 +2353,10 @@ function createUserscriptPanel(html, styles, icon, inlineStyles) {
   const gameData = createGameData();
   const reader = createWildreachReader(sendAlert, gameData);
   const renderTips = createQuoteTips(reader.tooltip);
+  const nativePrices = createNativePrices(gameData);
+  const renderInsights = createNativeInsights(reader.cell);
   let tipBook;
+  let tipMarket;
   let library;
   function pointedItem() {
     const local = shadow.querySelector("[data-wr-item]:hover") ?? shadow.querySelector("[data-wr-item]:focus-visible");
@@ -1732,10 +2394,16 @@ function createUserscriptPanel(html, styles, icon, inlineStyles) {
     root: shadow,
     site: location.hostname,
     available: true,
-    renderInline(status, book, stock, changed, pricesChanged = changed, readHints) {
+    renderInline(status, book, stock, changed, pricesChanged = changed, adviser) {
       const next = ["ready", "loading"].includes(status.connection) ? book : null;
       library = status.library;
-      if (next !== tipBook || changed) renderTips(next, readHints, pricesChanged);
+      const market = nativePrices(status, next);
+      if (market !== tipMarket || changed || pricesChanged) {
+        const context = market && { status, adviser, market };
+        renderTips(context);
+        renderInsights(context, changed || pricesChanged);
+      }
+      tipMarket = market;
       tipBook = next;
       inlineState = { status, book, stock };
       syncEntry(changed);
@@ -1743,7 +2411,9 @@ function createUserscriptPanel(html, styles, icon, inlineStyles) {
     preview(active) {
       if (active) {
         tipBook = null;
+        tipMarket = nativePrices(null, null);
         renderTips(null);
+        renderInsights(null);
         inlineState = undefined;
         syncEntry();
       }
@@ -1795,6 +2465,63 @@ function createUserscriptPanel(html, styles, icon, inlineStyles) {
   };
 }
 
+function createClanMarketLinks() {
+  const selector = ".clan-sheet .ib-narrow > .ib-give";
+  const marker = "[data-wr-clan-market]";
+  let panel;
+
+  function navigation() {
+    if (!panel?.isConnected || panel.querySelector("fieldset[disabled]")) return;
+    return gameMarketNavigation(panel.closest(".ui-root"));
+  }
+
+  function open(event) {
+    event.stopPropagation();
+    const button = event.currentTarget;
+    const row = button.parentElement;
+    const id = button.dataset.wrClanMarket;
+    if (!row || !panel?.contains(row) || row.dataset.row !== id || !visibleGameEntry(row)) return;
+    const market = navigation();
+    if (!market?.supports(id)) return;
+    const hasAmount = Array.from(panel.querySelectorAll('.ib-pick input[type="number"]')).some(input => Number(input.value) > 0);
+    if (hasAmount && !window.confirm("前往市场可能会清空已填写的捐献数量。仍要前往吗？")) return;
+    market.open(id);
+  }
+
+  return body => {
+    const current = body && Array.from(body.querySelectorAll(selector)).find(visibleGameEntry);
+    if (current !== panel) {
+      panel?.querySelectorAll(marker).forEach(button => button.remove());
+      panel = current;
+    }
+    if (!panel) return;
+    const market = navigation();
+    for (const row of panel.querySelectorAll(".ib-give-list .ib-mat")) {
+      const id = row.dataset.row;
+      const previous = row.querySelector(marker);
+      const icon = market?.supports(id) && row.querySelector(":scope > .icon");
+      if (icon && previous?.dataset.wrClanMarket === id) continue;
+      previous?.remove();
+      if (!icon) continue;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.dataset.wrClanMarket = id;
+      button.title = "前往市场：" + (row.querySelector(".ib-line > span")?.firstChild?.textContent.trim() || id);
+      button.setAttribute("aria-label", button.title);
+      button.style.cssText = "position:absolute;top:calc(4px * var(--k,1));left:calc(4px * var(--k,1));" +
+        "width:calc(40px * var(--k,1));height:calc(42px * var(--k,1));display:flex;align-items:end;justify-content:center;" +
+        "padding:0;border:0;background:transparent;cursor:pointer;touch-action:manipulation";
+      const badge = document.createElement("span");
+      badge.textContent = "市场";
+      badge.style.cssText = "font-size:max(10px,calc(11px * var(--k,1)));line-height:1.15;white-space:nowrap;padding:0 3px;" +
+        "color:var(--ui-accent,#ddb96d);background:var(--ui-input,#1c141b);border:1px solid var(--line,#84553a);border-radius:3px";
+      button.append(badge);
+      button.addEventListener("click", open);
+      icon.after(button);
+    }
+  };
+}
+
 function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, containEvents, syncEntry }, styles) {
   function createStrip(id) {
     const host = document.createElement("div");
@@ -1813,6 +2540,8 @@ function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, cont
 
   const { host: strip, row } = createStrip("wildreach-inline");
   const { host: entry, row: entryRow } = createStrip("wildreach-inventory-entry");
+  const renderClanMarket = createClanMarketLinks();
+  const renderCover = createCoverImporter(createStrip("wildreach-cover-entry"), sheet.getRootNode());
   entry.dataset.location = "tabs";
 
   function control(className) {
@@ -1935,6 +2664,8 @@ function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, cont
   function render({ status, book, stock } = {}, changed, bar) {
     if (changed) worth = validPrices = undefined;
     const mounted = mount(status, bar);
+    renderClanMarket(mounted?.body);
+    renderCover();
     if (!mounted) return;
     const { body, location } = mounted;
     const { job, market, selection } = status;
@@ -2071,10 +2802,10 @@ function createPanelLayout(sheet, scheduleFit, close) {
   return fit;
 }
 
-const platform = createUserscriptPanel("<svg class=\"symbols\" aria-hidden=\"true\" xmlns=\"http://www.w3.org/2000/svg\">\n    <symbol id=\"fire\" viewBox=\"0 0 24 24\"><path d=\"M12 2c1 6-6 7-4 12-2-1-3-3-3-4-5 12 14 17 15 5 .4-5-3-10-8-13Z\"/><path d=\"M10 21c-2-4 2-5 3-8 3 3 3 6 1 8\"/></symbol>\n    <symbol id=\"route\" viewBox=\"0 0 24 24\"><path d=\"m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2ZM9 3v16m6-14v16\"/></symbol>\n    <symbol id=\"hammer\" viewBox=\"0 0 24 24\"><path d=\"m14 11-9 10-3-3 10-9m-3-3 4-4 5 2 4 4-4 4-4-4-2 1Z\"/></symbol>\n    <symbol id=\"coins\" viewBox=\"0 0 24 24\"><ellipse cx=\"9\" cy=\"6\" rx=\"7\" ry=\"3\"/><path d=\"M2 6v4c0 2 3 3 6 3m8-7v3M2 10v4c0 2 2 3 5 3\"/><circle cx=\"16\" cy=\"15.5\" r=\"6\"/><path d=\"M16 14v3\"/></symbol>\n    <symbol id=\"bell\" viewBox=\"0 0 24 24\"><path d=\"M5 9a7 7 0 1 1 14 0v4l2 4H3l2-4zm5 11q2 3 4 0\"/></symbol>\n    <symbol id=\"bag\" viewBox=\"0 0 24 24\"><path d=\"M9 5V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1m-5 0h4a6 6 0 0 1 6 6v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-9a6 6 0 0 1 6-6ZM8 21v-7h8v7m-6-11h4\"/></symbol>\n    <symbol id=\"help\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M9 9a3 3 0 1 1 5 2.2c-1 .7-2 1-2 2.3M12 17h.01\"/></symbol>\n    <symbol id=\"arrow\" viewBox=\"0 0 24 24\"><path d=\"M4 12h16m-6-6 6 6-6 6\"/></symbol>\n    <symbol id=\"out\" viewBox=\"0 0 24 24\"><path d=\"M5 19 19 5M8 5h11v11\"/></symbol>\n    <symbol id=\"close\" viewBox=\"0 0 24 24\"><path d=\"m6 6 12 12M18 6 6 18\"/></symbol>\n    <symbol id=\"watch\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"14\" r=\"8\"/><path d=\"M12 10v4l3 1M10 2h4m-2 0v4m7 2 2-2\"/></symbol>\n    <symbol id=\"plus\" viewBox=\"0 0 24 24\"><path d=\"M4 12h16M12 4v16\"/></symbol>\n    <symbol id=\"rank\" viewBox=\"0 0 24 24\"><path d=\"M3 20h18M5 16v-5h3v5m3 0V5h3v11m3 0V8h3v8\"/></symbol>\n    <symbol id=\"compass\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"m16 8-2.5 5.5L8 16l2.5-5.5ZM12 1v3m0 16v3M1 12h3m16 0h3\"/></symbol>\n  </svg>\n  <header>\n    <div class=\"bar\">\n      <img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAABqklEQVR42mNkwAHUJJT+MwwicOvFPUZs4kwMQxwMeQ+w4Eo2odrmg8qhqxkY/mNLTqNJaKABIzHJxkGMA84+8OoH1R3RUosoYGqaCRd+q6+eHC2FBmcphAvQOtkwaNkixJcjKbp2mGDSGk1CQ6IUolpSQQZIyYYogJSc1CNOjCahwVkKIVdY1AM/R2NgtCLDBVxmZWIV35M2HcGeyY5Qn044OX1edAjO5jVhxGrOaBIa0kkIOdlkHroAZ0+3M8CqBldyMjfGnlROnkWUhOYMP0ZLoaGVhMyNf2CNSlzJBkVv2Uw428gH0aaajiM5oZRaSEmrWgApTO9yIdQYf0OI7x9NQkOgFEJONsjJAxdATjbIAKWkwlHxVeNIfiju2XJytBQa/D0yp7kVWBWdwxF9xABcSQLZTGQ1xNj1Yf3+0SQ0OJOQQKAj2Qa9uXAPzhYxUCLbnLQiSzh7Vt/x0SQ0PJrTuJIHsjglyQk52ZCanEaT0KAqhf4oytPN4qpF0WTr7bJtG01CgycJMeCYZqVncsKVtNriliKKy/sPGUanWQd9Ehpd7DGahEgHANtakCKSj5PQAAAAAElFTkSuQmCC\" alt=\"\" width=\"32\" height=\"32\">\n      <h1>荒野手札</h1>\n      <span id=\"connection\" class=\"status\" role=\"status\">连接中</span>\n      <button class=\"link\" id=\"exitDemo\" hidden>退出示例</button>\n      <button id=\"helpOpen\" class=\"icon-button\" aria-label=\"使用说明\" title=\"使用说明\"><svg><use href=\"#help\"/></svg></button>\n      <button id=\"collapse\" class=\"icon-button\" aria-label=\"收起手札\" title=\"收起手札（Esc）\" hidden><svg><use href=\"#close\"/></svg></button>\n    </div>\n    <nav role=\"tablist\" aria-label=\"助手工具\">\n      <button role=\"tab\" id=\"tab-watch\" aria-controls=\"watchPane\" aria-selected=\"true\"><svg><use href=\"#fire\"/></svg>挂机</button>\n      <button role=\"tab\" id=\"tab-plan\" aria-controls=\"planPane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#route\"/></svg>规划</button>\n      <button role=\"tab\" id=\"tab-batch\" aria-controls=\"batchPane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#hammer\"/></svg>合成表</button>\n      <button role=\"tab\" id=\"tab-sale\" aria-controls=\"salePane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#coins\"/></svg>市场</button>\n      <button role=\"tab\" id=\"tab-worth\" aria-controls=\"worthPane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#bag\"/></svg>身家</button>\n      <button role=\"tab\" id=\"tab-rank\" aria-controls=\"rankPane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#rank\"/></svg>对比</button>\n      <button role=\"tab\" id=\"tab-adventure\" aria-controls=\"adventurePane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#compass\"/></svg>冒险</button>\n    </nav>\n  </header>\n  <main>\n    <section role=\"tabpanel\" id=\"watchPane\" aria-labelledby=\"tab-watch\">\n      <article id=\"welcome\" class=\"card\">\n        <div class=\"scenery\">\n          <span class=\"overline\">WILDREACH IDLE</span>\n          <h2 id=\"welcomeTitle\">正在寻找游戏</h2>\n        </div>\n        <div class=\"pad stack\">\n          <p id=\"welcomeHint\">切换到游戏标签页，助手就会自动连接。</p>\n          <div class=\"actions\">\n            <a href=\"https://cn.wildreachidle.com/\" target=\"_blank\" rel=\"noreferrer\" class=\"button primary\" id=\"openGame\">打开游戏<svg><use href=\"#out\"/></svg></a>\n            <button id=\"enterDemo\">体验示例</button>\n          </div>\n        </div>\n      </article>\n      <article id=\"overview\" class=\"card\" hidden>\n        <div class=\"scenery\">\n          <span class=\"status\" id=\"jobState\"></span>\n          <h2 id=\"jobName\"></h2>\n          <p id=\"skill\"></p>\n        </div>\n        <div class=\"pad stack\">\n          <p id=\"jobNote\" class=\"hint\" hidden></p>\n          <div class=\"stack small-gap\" id=\"step\">\n            <div class=\"line\"><span>单次进度</span><strong id=\"stepTime\"></strong></div>\n            <progress id=\"stepBar\" aria-label=\"单次工作进度\" max=\"1\"></progress>\n          </div>\n          <div class=\"metrics\">\n            <div><span>理论次数 / 时</span><strong id=\"speed\"></strong></div>\n            <div><span id=\"leftLabel\">剩余次数</span><strong id=\"left\"></strong></div>\n            <div><span>预计完成</span><strong id=\"finish\" class=\"gold\"></strong></div>\n          </div>\n          <div class=\"line divided\"><span>工作队列</span><strong id=\"queue\"></strong></div>\n          <p id=\"queueItems\" class=\"hint\" hidden></p>\n          <p id=\"timingHint\" class=\"hint\"></p>\n        </div>\n      </article>\n      <button id=\"routeAlert\" class=\"card route-alert\" hidden></button>\n      <article id=\"record\" class=\"card pad stack\" hidden>\n        <div class=\"heading\">\n          <h2><svg><use href=\"#watch\"/></svg>本次记录</h2>\n          <span class=\"clock\" id=\"sessionTime\"></span>\n          <button class=\"link\" id=\"resetSession\" title=\"从当前余额重新计算\">重新计时</button>\n        </div>\n        <div class=\"metrics\">\n          <div><span>银币余额</span><strong id=\"silver\"></strong></div>\n          <div><span>银币增减</span><strong id=\"delta\"></strong></div>\n          <div><span>折合 / 时</span><strong id=\"hourly\"></strong></div>\n        </div>\n        <p class=\"hint\" id=\"sessionHint\"></p>\n        <div class=\"stack small-gap divided\">\n          <div class=\"line\"><span class=\"inline\"><svg><use href=\"#bag\"/></svg>背包</span><strong id=\"bagCount\"></strong></div>\n          <progress id=\"bagBar\" aria-label=\"背包使用率\" max=\"1\"></progress>\n        </div>\n      </article>\n      <article id=\"shortcuts\" class=\"card pad\">\n        <h2>随手算</h2>\n        <p class=\"hint\">点「体验示例」试用合成表、行情和技能排行。</p>\n        <button class=\"shortcut\" data-goto=\"plan\"><svg><use href=\"#route\"/></svg>采集与升级时间<svg><use href=\"#arrow\"/></svg></button>\n        <button class=\"shortcut\" data-goto=\"batch\"><svg><use href=\"#hammer\"/></svg>制作缺料与成本<svg><use href=\"#arrow\"/></svg></button>\n        <button class=\"shortcut\" data-goto=\"sale\"><svg><use href=\"#coins\"/></svg>市场税后利润<svg><use href=\"#arrow\"/></svg></button>\n        <button class=\"shortcut\" data-goto=\"worth\"><svg><use href=\"#bag\"/></svg>身家与库存明细<svg><use href=\"#arrow\"/></svg></button>\n        <button class=\"shortcut\" data-goto=\"rank\"><svg><use href=\"#rank\"/></svg>赚钱与升级方案<svg><use href=\"#arrow\"/></svg></button>\n      </article>\n      <article class=\"card pad\" id=\"notifications\">\n        <div class=\"heading\">\n          <h2><svg><use href=\"#bell\"/></svg>挂机提醒</h2>\n          <button class=\"link\" id=\"testAlert\">发送测试</button>\n        </div>\n        <label class=\"switch\">停工或回到待机<input type=\"checkbox\" role=\"switch\" data-alert=\"stop\"></label>\n        <label class=\"switch\">背包装满<input type=\"checkbox\" role=\"switch\" data-alert=\"full\"></label>\n        <label class=\"switch\">当前技能升级<input type=\"checkbox\" role=\"switch\" data-alert=\"level\"></label>\n        <p class=\"hint\" id=\"alertHint\">可以收起侧栏，请保持游戏标签页打开。浏览器休眠时提醒可能延迟。</p>\n      </article>\n    </section>\n\n    <section role=\"tabpanel\" id=\"planPane\" aria-labelledby=\"tab-plan\" hidden>\n      <article class=\"card pad source stack\">\n        <div class=\"heading\">\n          <div><p class=\"eyebrow\">规划项目</p><h2 id=\"planTitle\">采集或制作</h2></div>\n          <button class=\"primary compact\" id=\"pickPlan\">选择项目</button>\n        </div>\n        <p class=\"hint\" id=\"planFacts\"></p>\n        <button class=\"route-alert\" id=\"planRoute\" hidden></button>\n        <button class=\"compact\" id=\"planNext\" hidden></button>\n        <div id=\"planFromGame\" class=\"stack small-gap divided\" hidden>\n          <div class=\"heading\">\n            <div><p class=\"eyebrow\" id=\"planSource\"></p><h2 id=\"selectionName\"></h2></div>\n            <button class=\"compact\" id=\"usePlan\" disabled>用这个</button>\n          </div>\n          <p class=\"hint\" id=\"selectionInfo\"></p>\n          <div id=\"levelPlans\" class=\"stack small-gap\" hidden></div>\n        </div>\n      </article>\n      <article class=\"card pad stack\">\n        <div class=\"heading\"><h2>想攒到多少？</h2><button class=\"link\" data-reset=\"plan\">重置</button></div>\n        <div class=\"fields\">\n          <label><span id=\"planTargetLabel\">目标总数（含已有）</span><input data-bind=\"plan.target\" inputmode=\"numeric\" data-type=\"count\" placeholder=\"例如 100\"></label>\n          <label><span id=\"planOwnedLabel\">现在已有</span><input data-bind=\"plan.owned\" inputmode=\"numeric\" data-type=\"count\"></label>\n        </div>\n        <p class=\"hint\" id=\"planExample\">例如已有 20 件，想攒到 100 件，就再做 80 件。</p>\n        <details id=\"planAdvanced\">\n          <summary>手动调整速度和经验</summary>\n          <div class=\"stack\">\n            <label>项目名称<input data-bind=\"plan.name\" maxlength=\"50\" placeholder=\"例如开采铜矿\"></label>\n            <div class=\"segmented\" aria-label=\"计算方式\" role=\"group\">\n              <button data-mode=\"rate\" aria-pressed=\"true\">按时产</button>\n              <button data-mode=\"turn\" aria-pressed=\"false\">按单次</button>\n            </div>\n            <label id=\"rateInputs\">每小时产量<input data-bind=\"plan.rate\" inputmode=\"decimal\" data-type=\"decimal\" data-positive placeholder=\"如 720\"></label>\n            <div class=\"fields\" id=\"turnInputs\" hidden>\n              <label>单次耗时（秒）<input data-bind=\"plan.seconds\" inputmode=\"decimal\" data-type=\"decimal\" data-positive placeholder=\"如 5\"></label>\n              <label>单次产出<input data-bind=\"plan.perTurn\" inputmode=\"numeric\" data-type=\"count\" data-positive></label>\n            </div>\n            <div class=\"fields\">\n              <label>每小时可得经验<input data-bind=\"plan.xpRate\" inputmode=\"decimal\" data-type=\"decimal\" data-positive placeholder=\"例如 6000\"></label>\n              <label>升级还差经验<input data-bind=\"plan.xpNeed\" inputmode=\"decimal\" data-type=\"decimal\" placeholder=\"只影响升级时间\"></label>\n            </div>\n            <button id=\"useSkill\" hidden></button>\n          </div>\n        </details>\n      </article>\n      <article class=\"card pad results stack\">\n        <div class=\"line\"><h2>预计用时</h2><strong id=\"planTime\" class=\"big\"></strong></div>\n        <div class=\"line\"><span>目标还差</span><strong id=\"planGap\"></strong></div>\n        <div class=\"line\"><span>现在开始，约完成于</span><strong id=\"planEnd\"></strong></div>\n        <div class=\"line\"><span>期间可得经验</span><strong id=\"planXP\"></strong></div>\n        <div class=\"line\"><span>升到下一级用时</span><strong id=\"planLevel\"></strong></div>\n        <p class=\"hint\" id=\"planHint\"></p>\n      </article>\n    </section>\n\n    <section role=\"tabpanel\" id=\"batchPane\" aria-labelledby=\"tab-batch\" hidden>\n      <article class=\"card pad stack\" id=\"recipeCard\">\n        <div class=\"heading\">\n          <h2><svg><use href=\"#hammer\"/></svg>合成图鉴</h2>\n          <button class=\"link\" id=\"openPicks\">查看自选</button>\n        </div>\n        <div id=\"atlasLayout\" class=\"stack\">\n          <div id=\"atlasIndex\" class=\"stack small-gap\">\n            <input type=\"search\" id=\"recipeSearch\" placeholder=\"搜物品、材料、技能或怪物\" aria-label=\"搜索合成图鉴\" maxlength=\"60\" enterkeyhint=\"search\">\n            <div class=\"segmented\" role=\"group\" aria-label=\"图鉴目录\">\n              <button data-shelf=\"craft\" aria-pressed=\"true\">配方</button>\n              <button data-shelf=\"all\" aria-pressed=\"false\">物品</button>\n              <button data-shelf=\"stars\" aria-pressed=\"false\">收藏</button>\n              <button data-shelf=\"recent\" aria-pressed=\"false\">最近</button>\n            </div>\n            <div id=\"atlasFilters\" class=\"fields\">\n              <select aria-label=\"制作技能\" id=\"recipeSkill\"></select>\n              <select aria-label=\"制作条件\" id=\"recipeScope\"><option value=\"all\">全部等级</option><option value=\"eligible\">等级可做</option><option value=\"ready\">现料够做</option><option value=\"next\">即将解锁</option></select>\n            </div>\n            <div class=\"heading\">\n              <small id=\"recipeHint\" role=\"status\"></small>\n              <select id=\"recipeLevel\" aria-label=\"等级段\"></select>\n            </div>\n            <div class=\"atlas-pager\" id=\"atlasPager\">\n              <button class=\"compact\" id=\"atlasPrev\" aria-label=\"上一页\">‹</button>\n              <select id=\"atlasPage\" aria-label=\"跳到第几页\"></select>\n              <button class=\"compact\" id=\"atlasNext\" aria-label=\"下一页\">›</button>\n            </div>\n            <div id=\"recipeRows\" class=\"atlas-grid\"></div>\n            <p id=\"atlasHelp\" class=\"hint\">点物品查来源和用途。电脑悬停按 <kbd>R</kbd> 查配方，按 <kbd>U</kbd> 查用途。</p>\n          </div>\n          <div id=\"atlasDetail\" class=\"stack\" hidden>\n            <div id=\"atlasTop\" class=\"stack\"></div>\n            <div id=\"atlasUsesFilter\" class=\"fields\" hidden>\n              <input type=\"search\" id=\"atlasFind\" placeholder=\"搜成品或技能\" aria-label=\"在用途中搜索成品或技能\" maxlength=\"60\" enterkeyhint=\"search\">\n              <select id=\"atlasScope\" aria-label=\"用途条件\">\n                <option value=\"all\">全部用途</option><option value=\"eligible\">等级可做</option><option value=\"ready\">现料够做</option><option value=\"next\">即将解锁</option>\n              </select>\n            </div>\n            <div id=\"atlasResults\" class=\"stack\"></div>\n          </div>\n        </div>\n        <button class=\"compact\" id=\"resumeBatch\" hidden>继续上次试算</button>\n      </article>\n      <article id=\"batchSelection\" class=\"card pad source stack\" hidden>\n        <div class=\"heading\">\n          <div><p class=\"eyebrow\" id=\"batchLabel\"></p><h2 id=\"batchTitle\"></h2></div>\n          <button class=\"compact\" id=\"backRecipes\">换配方</button>\n        </div>\n        <div class=\"fields\" id=\"batchScale\">\n          <label>制作几次<input id=\"batchTurns\" value=\"1\" inputmode=\"numeric\" data-type=\"count\" data-positive></label>\n          <button id=\"useStock\" class=\"compact\"></button>\n        </div>\n        <p class=\"hint\" id=\"batchFacts\"></p>\n        <button class=\"route-alert\" id=\"batchRoute\" hidden></button>\n        <div id=\"ingredientList\"></div>\n      </article>\n      <article id=\"batchResults\" class=\"card pad results stack\" hidden>\n        <div class=\"line\"><h2>整批成本</h2><strong class=\"big\" id=\"batchTotal\"></strong></div>\n        <div class=\"line\"><span>平均每件成本</span><strong id=\"batchUnit\"></strong></div>\n        <div class=\"line\"><span>只买缺少的材料</span><strong id=\"batchPurchase\"></strong></div>\n        <p class=\"hint\" id=\"batchHint\"></p>\n        <div class=\"stack small-gap divided\" id=\"batchOffers\"></div>\n        <button class=\"primary\" id=\"toSale\" disabled>试算其他售价<svg><use href=\"#arrow\"/></svg></button>\n        <div class=\"actions\"><button class=\"compact\" id=\"planBatch\">按这批规划</button><button class=\"compact\" id=\"compareBatch\">加入对比</button></div>\n      </article>\n      <details class=\"card pad\" id=\"batchEditor\">\n        <summary>手动填写或修改配方</summary>\n        <div class=\"stack\">\n          <div id=\"batchFromGame\" class=\"stack small-gap\">\n            <div class=\"heading\">\n              <div><p class=\"eyebrow\">游戏中正在查看</p><h2 id=\"batchSource\"></h2></div>\n              <button class=\"compact\" id=\"useBatch\" disabled>用这个</button>\n            </div>\n            <p class=\"hint\" id=\"batchInfo\"></p>\n          </div>\n          <div class=\"heading\"><h2>整批用料</h2><button class=\"link\" data-reset=\"batch\">重置</button></div>\n          <div class=\"product-fields\">\n            <label>产物名称<input data-bind=\"batch.name\" maxlength=\"50\" placeholder=\"如铜锭\"></label>\n            <label>品级<select data-bind=\"batch.rarity\" data-grade-select></select></label>\n          </div>\n          <div class=\"fields\">\n            <label>这批做出几件<input data-bind=\"batch.output\" inputmode=\"numeric\" data-type=\"count\" data-positive></label>\n            <label>整批制作费（银）<input data-bind=\"batch.fee\" inputmode=\"decimal\" data-type=\"money\"></label>\n          </div>\n          <p class=\"hint\">已有材料也计入成本。免费填 0，留空表示待报价。</p>\n          <button class=\"compact\" id=\"priceMaterials\" disabled>按左一补齐材料价</button>\n          <div id=\"materials\"></div>\n          <button id=\"addMaterial\" class=\"dashed\"><svg><use href=\"#plus\"/></svg>添加材料</button>\n          <div class=\"heading divided\" id=\"optionEditor\"><h2><svg><use href=\"#rank\"/></svg>手动对比参数</h2></div>\n          <div class=\"fields\">\n            <label>技能<input data-bind=\"batch.skill\" maxlength=\"24\" placeholder=\"如锻造\"></label>\n            <label>整批耗时（秒）<input data-bind=\"batch.seconds\" data-type=\"decimal\" data-positive inputmode=\"decimal\" placeholder=\"对比时需要\"></label>\n            <label>整批经验<input data-bind=\"batch.experience\" data-type=\"decimal\" inputmode=\"decimal\" placeholder=\"升级对比用\"></label>\n            <label>缺价时的售价<input data-bind=\"batch.salePrice\" data-type=\"count\" data-positive inputmode=\"numeric\" placeholder=\"选填，整数银币\"></label>\n          </div>\n          <p class=\"hint\">比较时优先套用行情，缺价时使用手填价。无材料的采集可移除材料行，费用填 0。</p>\n          <button class=\"compact\" id=\"saveOption\">保存手填方案并对比</button>\n        </div>\n      </details>\n    </section>\n\n    <section role=\"tabpanel\" id=\"salePane\" aria-labelledby=\"tab-sale\" hidden>\n      <article class=\"card pad source stack\">\n        <div class=\"heading\">\n          <h2 id=\"marketName\">市场行情</h2>\n          <button class=\"primary compact\" id=\"pickSale\">选物品试算</button>\n        </div>\n        <p class=\"hint\" id=\"marketInfo\"></p>\n        <div id=\"marketSync\" hidden>\n          <div class=\"heading\">\n            <label class=\"switch\">后台读行情<input type=\"checkbox\" role=\"switch\" id=\"marketAuto\" aria-describedby=\"syncHint\"></label>\n            <button class=\"compact\" id=\"marketOnce\" aria-describedby=\"syncState\">读取一次</button>\n          </div>\n          <p class=\"hint\" id=\"syncState\" role=\"status\"></p>\n          <p class=\"hint\" id=\"syncHint\">开启后，游戏在前台时每 5 分钟查询一次市场目录。无需开市场，不会下单。</p>\n        </div>\n        <div id=\"quoteButtons\" class=\"fields\" hidden>\n          <button data-quote=\"ask\"><span>左一 · 最低卖价</span><strong id=\"askPrice\"></strong><small id=\"askQty\"></small></button>\n          <button data-quote=\"bid\"><span>右一 · 最高收购</span><strong id=\"bidPrice\"></strong><small id=\"bidQty\"></small></button>\n        </div>\n        <button id=\"useTicket\" hidden></button>\n      </article>\n      <div class=\"segmented\" role=\"group\" aria-label=\"市场工具\">\n        <button data-market-page=\"book\" aria-pressed=\"true\" id=\"bookTab\">行情簿</button>\n        <button data-market-page=\"calculator\" aria-pressed=\"false\">售价试算</button>\n      </div>\n      <article id=\"bookCard\" class=\"card pad stack\">\n        <div class=\"heading\">\n          <h2>本机行情</h2>\n          <button class=\"link\" id=\"importPrices\">导入</button>\n          <input type=\"file\" id=\"priceFile\" accept=\".json,application/json\" aria-label=\"导入本站行情文件\" hidden>\n          <button class=\"link\" id=\"exportPrices\">导出</button>\n          <button class=\"link\" id=\"clearPrices\">清空</button>\n        </div>\n        <input id=\"bookSearch\" type=\"search\" aria-label=\"搜索行情\" placeholder=\"搜索商品、品级或强化等级\" maxlength=\"60\">\n        <p class=\"hint\" id=\"bookTip\"></p>\n        <div class=\"price-grid column-labels\"><span>商品 / 记录时间</span><span>左一 · 卖</span><span>右一 · 收</span></div>\n        <div id=\"bookRows\"></div>\n        <button class=\"dashed\" id=\"bookMore\" hidden>显示更多</button>\n        <p class=\"hint\">点击价格试算。「总」是挂单总量，不是一档量；「×」是详情中的一档量。未分级列表价仅作普通未强化参考，行情满 24 小时不再套用。</p>\n      </article>\n      <article class=\"card pad stack\" data-calculator hidden>\n        <div class=\"heading\"><h2 id=\"saleTitle\">出售试算</h2><button class=\"link\" data-reset=\"sale\">重置</button></div>\n        <p id=\"saleChoice\" class=\"hint\">点「选物品试算」或在行情簿中点价格。</p>\n        <button id=\"saleReference\" class=\"route-alert\" hidden></button>\n        <div class=\"fields\" id=\"salePrices\" hidden>\n          <button class=\"compact\" data-sale-side=\"ask\"></button>\n          <button class=\"compact\" data-sale-side=\"bid\"></button>\n        </div>\n        <div class=\"fields\">\n          <label>每件卖多少银<input data-bind=\"sale.price\" inputmode=\"numeric\" data-type=\"count\" data-positive placeholder=\"可改价试算\"></label>\n          <label>出售数量<input data-bind=\"sale.quantity\" inputmode=\"numeric\" data-type=\"count\" data-positive></label>\n          <label>成本怎么算<select id=\"saleBasis\"></select></label>\n          <label>这批总成本（银）<input data-bind=\"sale.cost\" inputmode=\"decimal\" data-type=\"money\" placeholder=\"可直接改总价\"></label>\n        </div>\n        <p class=\"hint\" id=\"saleDepth\"></p>\n        <details id=\"saleAdvanced\">\n          <summary>修改商品、品级或回收价</summary>\n          <div class=\"stack\">\n            <div class=\"product-fields\">\n              <label>商品名称<input data-bind=\"sale.name\" maxlength=\"50\" placeholder=\"如铜锭\"></label>\n              <label>品级<select data-bind=\"sale.rarity\" data-grade-select></select></label>\n            </div>\n            <label>商人回收单价（银）<input data-bind=\"sale.merchant\" inputmode=\"decimal\" data-type=\"money\" placeholder=\"未知时可补填\"></label>\n          </div>\n        </details>\n      </article>\n      <article class=\"card pad results stack\" data-calculator hidden>\n        <div class=\"line\"><h2>税后净利润</h2><strong class=\"big\" id=\"profit\"></strong></div>\n        <div class=\"metrics\">\n          <div><span>保本单价</span><strong id=\"breakEven\"></strong></div>\n          <div><span>单件净利</span><strong id=\"unitProfit\"></strong></div>\n          <div><span>成本回报率</span><strong id=\"roi\"></strong></div>\n        </div>\n        <div class=\"line divided\"><span>成交总额</span><strong id=\"gross\"></strong></div>\n        <div class=\"line\"><span>卖方税（3%）</span><strong id=\"tax\"></strong></div>\n        <div class=\"line\"><span>税后实收</span><strong id=\"net\"></strong></div>\n        <div class=\"line divided\"><span id=\"merchantLabel\">商人每件回收</span><strong id=\"merchantUnit\"></strong></div>\n        <div class=\"line\"><span>整批卖给商人</span><strong id=\"merchantTotal\"></strong></div>\n        <div class=\"line\"><span>走市场多赚</span><strong id=\"vsMerchant\"></strong></div>\n        <p class=\"hint\" id=\"saleHint\"></p>\n      </article>\n    </section>\n    <section role=\"tabpanel\" id=\"worthPane\" aria-labelledby=\"tab-worth\" hidden>\n      <article class=\"card\">\n        <div class=\"scenery balance\">\n          <span class=\"eyebrow\">已知身家 · 银币</span>\n          <h2 id=\"worthTotal\">—</h2>\n          <p id=\"worthSummary\">等待读取当前角色的库存</p>\n        </div>\n        <div class=\"pad stack\">\n          <div class=\"segmented\" role=\"group\" aria-label=\"库存估值方式\">\n            <button data-worth-side=\"bid\" aria-pressed=\"true\">右一估值</button>\n            <button data-worth-side=\"ask\" aria-pressed=\"false\">左一挂售</button>\n            <button data-worth-side=\"merchant\" aria-pressed=\"false\">商人回收</button>\n          </div>\n          <div class=\"metrics\">\n            <div><span>银币余额</span><strong id=\"worthSilver\"></strong></div>\n            <div><span>物品估值</span><strong id=\"worthGoods\"></strong></div>\n            <div><span>缺价种类</span><strong id=\"worthMissing\"></strong></div>\n          </div>\n          <div class=\"line divided\"><span>右一已知深度内可卖</span><strong id=\"worthLiquid\"></strong></div>\n          <p class=\"hint\" id=\"worthHint\"></p>\n        </div>\n      </article>\n      <article class=\"card pad stack\">\n        <div class=\"heading\"><h2>本次库存快照</h2><button class=\"link\" id=\"clearInventory\">清空快照</button></div>\n        <div class=\"stock-sources\" id=\"stockSources\"></div>\n        <p class=\"hint\" id=\"stockHint\"></p>\n      </article>\n      <article class=\"card pad stack\">\n        <div class=\"heading\"><h2>物品明细</h2><button class=\"link\" data-goto=\"sale\" id=\"toBook\">查看行情</button></div>\n        <input id=\"stockSearch\" type=\"search\" aria-label=\"搜索库存\" placeholder=\"搜索物品、品级或存放处\" maxlength=\"60\">\n        <div id=\"stockRows\"></div>\n        <button class=\"dashed\" id=\"stockMore\" hidden>显示更多</button>\n      </article>\n    </section>\n    <section role=\"tabpanel\" id=\"rankPane\" aria-labelledby=\"tab-rank\" hidden>\n      <article class=\"card pad source stack\">\n        <div class=\"heading\"><h2>收益对比</h2><small id=\"rankCount\"></small></div>\n        <div class=\"segmented\" role=\"group\" aria-label=\"比较指标\">\n          <button data-rank-mode=\"profit\" aria-pressed=\"true\">最赚钱</button>\n          <button data-rank-mode=\"upgrade\" aria-pressed=\"false\">经验多</button>\n        </div>\n        <div class=\"segmented\" id=\"experienceModes\" role=\"group\" aria-label=\"经验排名方式\" hidden>\n          <button data-xp-mode=\"balanced\" aria-pressed=\"true\">综合成本</button>\n          <button data-xp-mode=\"speed\" aria-pressed=\"false\">只看经验</button>\n        </div>\n        <div class=\"fields\">\n          <label>对比范围<select id=\"rankScope\"><option value=\"eligible\">等级可做</option><option value=\"ready\">现料够做</option><option value=\"picks\">我的自选</option></select></label>\n          <label>技能<select id=\"rankSkill\"></select></label>\n          <label>产物卖给谁<select id=\"sellSide\"><option value=\"bid\">右一 · 即卖</option><option value=\"ask\">左一 · 挂售</option><option value=\"merchant\">商人回收</option></select></label>\n          <label>排名成本<select id=\"rankBasis\"><option value=\"direct\">左一直购</option><option value=\"scratch\">从零制作</option></select></label>\n          <label id=\"levelGoal\" hidden>升到几级<input id=\"targetLevel\" data-type=\"count\" data-positive inputmode=\"numeric\" placeholder=\"默认下一级\"></label>\n          <label id=\"xpGoal\" hidden>还需经验<input id=\"targetXP\" data-type=\"decimal\" data-positive inputmode=\"decimal\" placeholder=\"如 1000\"></label>\n          <label id=\"incomeField\" hidden>赚银速度（银/分）<input id=\"rankIncome\" data-type=\"money\" data-positive inputmode=\"decimal\"></label>\n        </div>\n        <p id=\"rankProgress\" class=\"hint\" hidden></p>\n        <p class=\"hint\" id=\"rankHint\"></p>\n        <div class=\"actions\" id=\"rankLinks\">\n          <button class=\"link\" id=\"rankRecipes\">去合成表选配方</button>\n          <button class=\"link\" id=\"rankVerify\" hidden>核对当前报价</button>\n          <button class=\"link\" id=\"rankMarket\">去市场读行情</button>\n        </div>\n        <div id=\"rankFallback\" class=\"stack small-gap divided\" hidden>\n          <button class=\"compact\" id=\"captureOption\"></button>\n          <button class=\"link\" id=\"rankFillXP\" hidden></button>\n        </div>\n      </article>\n      <details id=\"skillLeaders\" class=\"card pad\" hidden open>\n        <summary>各技能最高时薪 · 点选查看</summary>\n        <div id=\"rankSummary\"></div>\n      </details>\n      <div class=\"stack\" id=\"rankRows\"></div>\n      <button class=\"dashed\" id=\"rankMore\" hidden>显示更多</button>\n      <p class=\"hint\">直购按左一买材料。从零制作按左一买基础原料，逐级制作半成品，经验只计目标技能，含同技能的前置制作。即卖量和商人总价按所选排名方案的产量计算。卖方税按同种产物成交总额的 3% 向下取整，商人免税。先看近 1 天，成交不足 10 件时扩至近 3 天。在售量达到同期成交量的一半提示偏多，达到全部提示饱和。</p>\n    </section>\n    <section role=\"tabpanel\" id=\"adventurePane\" aria-labelledby=\"tab-adventure\" hidden>\n      <div class=\"segmented\" id=\"adventureNav\" role=\"group\" aria-label=\"冒险工具\">\n        <button data-adventure=\"route\" aria-pressed=\"true\">顺路</button>\n        <button data-adventure=\"gift\" aria-pressed=\"false\">送礼</button>\n        <button data-adventure=\"quest\" aria-pressed=\"false\">委托</button>\n        <button data-adventure=\"fight\" aria-pressed=\"false\">出战</button>\n        <button data-adventure=\"book\" aria-pressed=\"false\">刷书</button>\n      </div>\n      <article id=\"adventureTools\" class=\"card pad stack small-gap\">\n        <div class=\"heading\"><h2 id=\"adventureTitle\"></h2><small class=\"gold\" id=\"adventureCount\"></small></div>\n        <div class=\"fields\" id=\"adventureFilter\">\n          <input type=\"search\" id=\"adventureSearch\" aria-label=\"筛选冒险目标\" maxlength=\"50\">\n          <select id=\"adventureChoice\" aria-label=\"选择冒险目标\"></select>\n        </div>\n        <div class=\"fields\" id=\"giftFilters\" hidden>\n          <select aria-label=\"送礼策略\" id=\"giftMode\"><option value=\"budget\">买礼最省</option><option value=\"fast\">尽快达标</option><option value=\"stock\">库存优先</option></select>\n          <select aria-label=\"好感目标\" id=\"giftTarget\"><option value=\"\">下一门槛</option><option value=\"20\">相识 · 15</option><option value=\"60\">友好 · 40</option><option value=\"120\">亲近 · 60</option><option value=\"150\">缘分 · 75</option><option value=\"180\">满好感 · 90</option></select>\n        </div>\n        <div class=\"segmented\" id=\"questFilters\" role=\"group\" aria-label=\"按奖励找委托\" hidden>\n          <button data-reward=\"all\" aria-pressed=\"true\">全部</button><button data-reward=\"speed\">永久加速</button><button data-reward=\"recipe\">配方</button><button data-reward=\"item\">物品</button>\n        </div>\n        <label class=\"switch\" id=\"wageFilter\" hidden>计入这段时间本可赚的银币<input id=\"bookWage\" type=\"checkbox\" role=\"switch\" checked></label>\n        <p class=\"hint\" id=\"adventureHint\"></p>\n      </article>\n      <div id=\"adventureBody\" class=\"stack\"></div>\n    </section>\n  </main>\n  <template id=\"materialRow\">\n    <div class=\"material stack small-gap\">\n      <div class=\"heading\">\n        <input data-field=\"name\" placeholder=\"材料名称\" aria-label=\"材料名称\" maxlength=\"50\">\n        <select data-grade-select aria-label=\"材料品级\"></select>\n        <strong data-short></strong>\n        <button class=\"icon-button\" data-remove aria-label=\"移除材料\" title=\"移除材料\"><svg><use href=\"#close\"/></svg></button>\n      </div>\n      <div class=\"fields three\">\n        <label>已有<input data-field=\"have\" inputmode=\"numeric\" data-type=\"count\"></label>\n        <label>整批所需<input data-field=\"need\" inputmode=\"numeric\" data-type=\"count\" data-positive placeholder=\"数量\"></label>\n        <label>单价<input data-field=\"price\" inputmode=\"decimal\" data-type=\"money\" placeholder=\"待填\"></label>\n      </div>\n      <button class=\"link\" data-material-price hidden></button>\n    </div>\n  </template>\n  <dialog id=\"picker\" aria-labelledby=\"pickerTitle\">\n    <div class=\"heading\"><h2 id=\"pickerTitle\"></h2><button id=\"pickerClose\" class=\"icon-button\" aria-label=\"关闭选择\"><svg><use href=\"#close\"/></svg></button></div>\n    <input type=\"search\" id=\"pickerSearch\" placeholder=\"输入名称或技能\" aria-label=\"搜索项目或物品\" maxlength=\"60\" autofocus>\n    <div id=\"pickerList\">\n      <div id=\"pickerRows\"></div>\n      <button class=\"dashed\" id=\"pickerMore\" hidden>显示更多</button>\n    </div>\n  </dialog>\n  <dialog id=\"guide\" aria-labelledby=\"guideTitle\">\n    <div class=\"heading\"><h2 id=\"guideTitle\">使用手札</h2><button id=\"helpClose\" class=\"icon-button\" aria-label=\"关闭说明\" autofocus><svg><use href=\"#close\"/></svg></button></div>\n    <div class=\"stack\">\n      <p>安装后刷新荒野放置，进入角色并使用简体中文。</p>\n      <p><b>挂机</b>　提醒默认关闭。停工或待机持续约 2 秒才提醒，手动暂停不提醒。开启后可发送测试。</p>\n      <p><b>规划</b>　点「选择项目」，选采集或制作，再改目标数量。也可以直接按升到下一级规划。</p>\n      <p><b>市场</b>　油猴版默认后台读取行情，可在市场页关闭。左一是最低卖价，右一是最高收购价，打开商品详情可补充一档量。</p>\n      <p><b>合成表</b>　搜物品并点图标，查看配方与用途。电脑悬停物品按 R 看来源，按 U 看用途。点材料继续追溯，点星标收藏。筛等级段或直接跳页，选好配方就能试算、规划或对比。</p>\n      <p><b>冒险</b>　「顺路」匹配当前工作和队列；「委托」按奖励反查居民；「送礼」比较左一成本或库存机会成本。已接交付优先预留，仓库里的物品要取出才算达标。</p>\n      <p><b>出战与刷书</b>　出战页自动检查装备、命中和四槽补给。战斗中按本页击杀与库存变化估算刷书成本；掉率是概率，不是保底。</p>\n      <p><b>售价试算</b>　点「选物品试算」，切换左一或右一，也可以改售价。总成本可以按配方、买入价或手填计算。</p>\n      <p><b>身家</b>　「角色直读」自动统计库存。「画面识别」需打开背包、未筛选的仓库和角色装备页，转移物品后请重新查看。</p>\n      <p><b>对比</b>　「最赚钱」按每小时净收益排序。「经验多」可按每分钟实得经验排序，也可把补赚净亏损的时间计入总耗时。净收益为正表示盈利，为负表示亏损。</p>\n      <button id=\"guideDemo\">体验示例</button>\n      <a href=\"https://cn.wildreachidle.com/legal/zh-Hans/rules.html\" target=\"_blank\" rel=\"noreferrer\">查看官方游戏规则<svg><use href=\"#out\"/></svg></a>\n    </div>\n  </dialog>\n  <dialog id=\"clearDialog\" aria-labelledby=\"clearTitle\">\n    <div class=\"stack\">\n      <h2 id=\"clearTitle\">确认清空？</h2>\n      <p id=\"clearMessage\"></p>\n      <div class=\"actions\"><button id=\"cancelClear\" autofocus>取消</button><button id=\"confirmClear\" class=\"primary\">确认清空</button></div>\n    </div>\n  </dialog>\n  <div id=\"toast\" role=\"status\" hidden></div>",
-":host {\n  all: initial;\n  color-scheme: dark;\n  --bg: #1d1721;\n  --card: #2b222e;\n  --field: #211b26;\n  --line: #4e3e4b;\n  --gold: #ffce82;\n  --ink: #fff1dd;\n  --muted: #c3afbb;\n  --mint: #91e2ba;\n  --red: #ffa294;\n  --pad: clamp(12px, 4vw, 18px);\n  font: 14px/1.55 \"Segoe UI\", \"Microsoft YaHei UI\", \"PingFang SC\", system-ui, sans-serif;\n  font-variant-numeric: tabular-nums;\n  background: var(--bg);\n  color: var(--ink);\n  overflow-wrap: anywhere;\n  scrollbar-width: thin;\n  scrollbar-color: #5c4a5a var(--bg);\n}\n* { box-sizing: border-box; }\n[hidden], .symbols { display: none !important; }\nbody, h1, h2, p { margin: 0; }\nbody { max-width: 540px; margin: auto; }\nsvg {\n  width: 18px;\n  height: 18px;\n  flex: none;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.8;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  pointer-events: none;\n}\nh1 { font-size: 18px; letter-spacing: .08em; white-space: nowrap; margin-right: auto; }\nh2 { font-size: 15px; letter-spacing: .025em; }\nstrong, b { font-weight: 650; }\nbutton, input, select, .button { color: inherit; font: inherit; }\nbutton, a, .switch { cursor: pointer; -webkit-tap-highlight-color: transparent; }\nbutton, a, h2, .inline, .heading, .bar, .status, .line, .switch, .actions, nav {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\nbutton, .button {\n  justify-content: center;\n  min-height: 42px;\n  padding: 7px 12px;\n  border: 1px solid #67515a;\n  border-radius: 8px;\n  background: #3b303e;\n  line-height: 1.4;\n  font-weight: 600;\n  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;\n}\nbutton:disabled { opacity: .52; cursor: default; }\nbutton:hover:not(:disabled), .button:hover { background-color: #4e3b47; border-color: #987562; }\nbutton:active:not(:disabled), .button:active { filter: brightness(.9); }\na { color: var(--gold); text-decoration: none; }\na:not(.button):hover { text-decoration: underline; }\n:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }\n.primary {\n  background: var(--gold);\n  border-color: var(--gold);\n  box-shadow: inset 0 -2px #e59c50;\n  color: #332232;\n}\n.primary:hover:not(:disabled) { background-color: #ffe0a0; border-color: #ffe0a0; }\n.link, .icon-button, nav button, .shortcut, .segmented button {\n  background: none;\n  border: 0;\n  padding: 0;\n}\n.icon-button { width: 38px; min-height: 38px; flex: none; color: var(--muted); margin-right: -7px; }\n.icon-button svg { width: 20px; height: 20px; }\n.link {\n  min-height: 36px;\n  padding: 4px 7px;\n  margin: -5px -7px -5px 0;\n  font-size: 13px;\n  color: var(--gold);\n  flex: none;\n}\nheader {\n  position: sticky;\n  top: 0;\n  z-index: 2;\n  background: var(--bg);\n  border-bottom: 1px solid var(--line);\n}\n.bar { padding: 10px var(--pad) 7px; }\n.bar img { image-rendering: pixelated; }\n.status {\n  gap: 6px;\n  font-weight: 600;\n  font-size: 12px;\n  line-height: 1.5;\n  color: var(--muted);\n  white-space: nowrap;\n}\n.status::before {\n  content: \"\";\n  width: 7px;\n  height: 7px;\n  border-radius: 50%;\n  background: currentColor;\n  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 10%, transparent);\n}\nnav { padding: 0 6px; gap: 2px; }\nnav button { min-height: 54px; flex: 1; flex-direction: column; gap: 4px; color: var(--muted); border-radius: 6px 6px 0 0; font-size: 13px; white-space: nowrap; }\nnav button[aria-selected=\"true\"] {\n  background: linear-gradient(transparent, #ffbb7013);\n  color: var(--gold);\n  box-shadow: inset 0 -2px var(--gold);\n}\nmain { padding: 14px clamp(10px, 3.4vw, 16px) 18px; }\nsection, .stack { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }\n.small-gap { gap: 7px; }\n.card, dialog {\n  border: 1px solid var(--line);\n  border-radius: 13px;\n  background-color: var(--card);\n  box-shadow: 0 3px 6px #110d151f;\n  overflow: clip;\n}\n.pad { padding: var(--pad); }\n.heading, .line, .switch { justify-content: space-between; }\n.heading > :first-child, .line > * { min-width: 0; }\n.heading > :first-child { margin-right: auto; }\nh2 svg, .shortcut svg:first-child { color: var(--gold); }\n.hint, .line > span, .metrics span, .clock, label, small { color: var(--muted); }\n.hint { font-size: 12px; line-height: 1.65; }\n.gold, .big, #guide b { color: var(--gold); }\n[data-tone=\"good\"] { color: var(--mint); }\n[data-tone=\"warn\"] { color: var(--red); }\n[data-tone=\"gold\"] { color: var(--gold); }\n.actions > * { flex: 1; }\n.divided { border-top: 1px solid var(--line); padding-top: 12px; }\n.line { font-size: 13px; }\n.line > strong { text-align: right; font-size: 14px; }\n.line > .big { font-size: 21px; line-height: 1.3; max-width: 70%; }\n.metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }\n.metrics > div + div { padding-left: 10px; border-left: 1px solid var(--line); }\n.metrics span, .metrics strong { display: block; }\n.metrics span { font-size: 12px; }\n.metrics strong { font-size: clamp(15px, 4.5vw, 18px); margin-top: 4px; line-height: 1.35; }\n.scenery {\n  padding: 17px 33% 15px var(--pad);\n  min-height: 110px;\n  display: flex;\n  flex-direction: column;\n  justify-content: center;\n  align-items: start;\n  gap: 5px;\n  background: linear-gradient(90deg, #2b2130 2%, #2b2130d9 39%, #2b213000 82%),\n    url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNjAgNTIiIHNoYXBlLXJlbmRlcmluZz0iY3Jpc3BFZGdlcyI+DQogIDxkZWZzPg0KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0ic2t5IiB4Mj0iMCIgeTI9IjEiPg0KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iIzUwMzQ1NCIvPg0KICAgICAgPHN0b3Agb2Zmc2V0PSIuNTEiIHN0b3AtY29sb3I9IiNjNDYzNjciLz4NCiAgICAgIDxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iI2ZmYmE2NCIvPg0KICAgIDwvbGluZWFyR3JhZGllbnQ+DQogICAgPGcgaWQ9ImZpciI+DQogICAgICA8cGF0aCBkPSJNMCAwaDF2M2gxdjJoMXYxSDJ2MmgydjJIMnYxaDF2MmgydjJIMXYzSDB2LTNoLTR2LTJoMnYtMmgxdi0xaC0yVjhoMlY2aC0xVjVoMVYzaDFaIi8+DQogICAgPC9nPg0KICAgIDxwYXRoIGlkPSJzdGFyIiBkPSJNMCAwaDF2MWgxdjFIMXYxSDBWMmgtMVYxaDFaIi8+DQogIDwvZGVmcz4NCiAgPHBhdGggZmlsbD0idXJsKCNza3kpIiBkPSJNMCAwaDE2MHY1MkgweiIvPg0KICA8ZyBmaWxsPSIjZmZkZGEwIj4NCiAgICA8dXNlIGhyZWY9IiNzdGFyIiB4PSI4OSIgeT0iOSIvPjx1c2UgaHJlZj0iI3N0YXIiIHg9IjE0OCIgeT0iNiIvPg0KICAgIDxwYXRoIGQ9Ik03MCAxMmgxdjFoLTF6bTUtOGgxdjFoLTF6bTI0IDNoMXYxaC0xem05IDVoMXYxaC0xem0xNC05aDF2MWgtMXptMTggN2gxdjFoLTF6bTE0IDVoMXYxaC0xeiIvPg0KICA8L2c+DQogIDxwYXRoIGZpbGw9IiNmOTk3NjQiIGQ9Ik0xMjEgMTFoMTB2MWgydjJoMnYyaDF2MTBoLTF2MmgtMnYyaC0ydjFoLTEwdi0xaC0ydi0yaC0ydi0yaC0xVjE2aDF2LTJoMnYtMmgyeiIvPg0KICA8cGF0aCBmaWxsPSIjZmZlMjk0IiBkPSJNMTIyIDEzaDh2MWgydjJoMXYyaDF2NmgtMXYyaC0xdjJoLTJ2MWgtOHYtMWgtMnYtMmgtMXYtMmgtMXYtNmgxdi0yaDF2LTJoMnoiLz4NCiAgPHBhdGggZmlsbD0iI2U1OTA4MCIgZD0iTTkyIDE2aDV2LTFoN3YxaDV2MUg5MnptMzkgNGg5di0xaDl2MWg1djFoLTIzem0tNjAgM2gxMHYtMWg4djFoOXYxSDcxeiIvPg0KICA8cGF0aCBmaWxsPSIjZmZkOTkwIiBkPSJNMTA2IDIyaDExdjFoLTExem0zMi03aDh2MWgtOHptLTIgMTBoMTB2MWgtMTB6Ii8+DQogIDxwYXRoIGZpbGw9IiM4MTUwNjYiIGQ9Ik00MCAzMmgxOHYtNGg4di0zaDZ2LTJoNHYtMmg0di0yaDZ2M2g0djNoNnYzaDV2LTNoNHYtMmg0di0zaDN2LTJoM3YtMmgzdjNoM3YzaDJ2MmgzdjJoM3YyaDR2Mmg3di00aDV2LTRoM3YtMmg1djNoN3YyOUg0MHoiLz4NCiAgPHBhdGggZmlsbD0iI2VkYWM4MiIgZD0iTTEwNCAyNGgydi0yaDN2LTJoM3YtMmgzdi0yaDN2M2gzdjNoMnYyaC0zdi0xaC0zdi0yaC0ydjJoLTR2MmgtM3YtMXoiLz4NCiAgPHBhdGggZmlsbD0iIzUxNDE1ZCIgZD0iTTMyIDM5aDI2di00aDEydi00aDl2LTNoNHYtM2g0di0zaDR2M2g0djJoNHYyaDR2Mmg3djJoNnYyaDd2LTJoNXYtM2g0di0yaDR2LTJoMnYtM2gzdi0yaDJ2LTNoM3YtMmgzdjJoM3YzaDN2M2gzdjJoMnYyNkgzMnoiLz4NCiAgPHBhdGggZmlsbD0iI2MzODE4NSIgZD0iTTEzNiAyNmgydi0zaDN2LTJoMnYtM2gzdi0yaDN2MmgzdjNoM3YzaC00di0yaC0ydi0xaC0ydjJoLTN2LTFoLTJ2M2gtMnYxeiIvPg0KICA8cGF0aCBmaWxsPSIjMzg0NTU2IiBkPSJNMCA0NGg1NnYtN2gzMXYtMmg3di0yaDl2MWg1djJoNnYyaDEwdi0yaDV2LTFoNnYtMmgxMXYtMmgxNHYyMUgweiIvPg0KICA8ZyBmaWxsPSIjMzQ0NTU1Ij4NCiAgICA8dXNlIGhyZWY9IiNmaXIiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDkxIDI0KSBzY2FsZSguOCkiLz4NCiAgICA8dXNlIGhyZWY9IiNmaXIiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDk4IDIyKSBzY2FsZSguOCkiLz4NCiAgICA8dXNlIGhyZWY9IiNmaXIiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDEwNCAyNikgc2NhbGUoLjcpIi8+DQogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxMTAgMjkpIHNjYWxlKC41KSIvPg0KICAgIDx1c2UgaHJlZj0iI2ZpciIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMTM4IDI2KSBzY2FsZSguNikiLz4NCiAgICA8dXNlIGhyZWY9IiNmaXIiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDE0NCAyMykgc2NhbGUoLjgpIi8+DQogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxNTIgMjIpIHNjYWxlKC45KSIvPg0KICA8L2c+DQogIDxwYXRoIGZpbGw9IiM1YzZkNzkiIGQ9Ik05NSAzOGg1NHYxMEg5NXoiLz4NCiAgPHBhdGggZmlsbD0iI2M1ODU3MiIgZD0iTTExMCAzOGgyM3YxaC0yM3ptNiAyaDEzdjFoLTEzem0tMiAyaDEwdjFoLTEwem0xMSAxaDR2MWgtNHptLTYgMmg0djFoLTR6Ii8+DQogIDxnIGZpbGw9IiMyMzM0M2UiPg0KICAgIDxwYXRoIGQ9Ik0wIDM3aDcwdi0yaDl2MWg2djJoOHYxaDV2Mmg2djFoNnYyaDR2MmgxMXYtMWg1di0yaDR2LTNoOHYtMmg3di0zaDExdjE3SDB6Ii8+DQogICAgPHVzZSBocmVmPSIjZmlyIiB4PSI3OSIgeT0iMjAiLz48dXNlIGhyZWY9IiNmaXIiIHg9Ijg5IiB5PSIyMyIvPjx1c2UgaHJlZj0iI2ZpciIgeD0iMTAyIiB5PSIzMCIvPg0KICAgIDx1c2UgaHJlZj0iI2ZpciIgeD0iMTQ1IiB5PSIyNCIvPjx1c2UgaHJlZj0iI2ZpciIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMTU0IDEzKSBzY2FsZSgxLjYpIi8+DQogICAgPHVzZSBocmVmPSIjZmlyIiB4PSIxNTkiIHk9IjE4Ii8+DQogIDwvZz4NCiAgPHBhdGggZmlsbD0iIzI3MjQzMyIgZD0iTTAgNDNoNzh2Mmg3di0xaDh2MWg2djJoMTF2LTFoMTJ2MWg4di0yaDE1di0yaDE1djlIMHoiLz4NCiAgPHBhdGggZmlsbD0iIzdlNDg0NyIgZD0iTTEyNCA0NWgxOHYxaDR2MWgtMjR2LTFoMnoiLz4NCiAgPHBhdGggZmlsbD0iI2ZmYmQ2OSIgZD0iTTEyOSA0NXYtMmgxdi0yaDF2LTJoMXYtMmgxdi0yaDJ2MmgxdjJoMXYyaDF2MmgxdjJ6Ii8+DQogIDxwYXRoIGZpbGw9IiNiYjU4NTIiIGQ9Ik0xMzUgMzVoNXYyaDF2MmgxdjJoMXYyaDF2MmgtNXYtMmgtMXYtMmgtMXYtMmgtMXYtMmgtMXoiLz4NCiAgPHBhdGggZmlsbD0iIzYxMzU0NyIgZD0iTTEzMiA0NXYtMmgxdi0yaDF2LTJoMXYyaDF2MmgxdjJ6Ii8+DQogIDxwYXRoIGZpbGw9IiNlMDZiNGYiIGQ9Ik0xMTggNDNoMXYtMmgxdi0yaDF2M2gxdjFoMXYyaC01eiIvPg0KICA8cGF0aCBmaWxsPSIjZmZkZTdiIiBkPSJNMTE5IDQzaDF2LTFoMXYxaDF2MmgtM3ptMi02aDF2MWgtMXptLTMtMmgxdjFoLTF6Ii8+DQogIDxwYXRoIGZpbGw9IiNlNzkwNTQiIGQ9Ik0xMTcgNDVoN3YxaC03em0tMiAyaDZ2MWgtNnptNyAxaDR2MWgtNHoiLz4NCiAgPGcgZmlsbD0iIzIwMWUyYiI+DQogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSg5NiAyOSkgc2NhbGUoMS4yNSkiLz4NCiAgICA8dXNlIGhyZWY9IiNmaXIiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDE1MCAyNCkgc2NhbGUoMS44KSIvPg0KICAgIDx1c2UgaHJlZj0iI2ZpciIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMTU4IDI5KSBzY2FsZSgxLjMpIi8+DQogIDwvZz4NCjwvc3ZnPg0K\") right bottom / cover no-repeat;\n  border-bottom: 1px solid var(--line);\n  text-shadow: 0 1px 3px #201423;\n}\n.scenery h2 { font-size: 21px; line-height: 1.35; }\n.scenery .status { font-size: 13px; }\n.scenery p { color: #f5dcca; font-size: 12px; }\n.overline, .eyebrow { color: var(--gold); font-weight: 650; font-size: 12px; letter-spacing: .06em; }\n.overline { font: 600 11px/1.6 Consolas, monospace; letter-spacing: .12em; }\n#welcome .pad > p { font-size: 13px; color: #e5d2cc; }\n#shortcuts { padding-bottom: 6px; }\n#shortcuts p { margin: 4px 0 10px; }\n.shortcut { width: 100%; min-height: 46px; border-top: 1px solid var(--line); border-radius: 0; }\n.shortcut svg:last-child { margin-left: auto; width: 16px; color: var(--muted); }\n.shortcut:hover { color: var(--gold); }\nprogress { display: block; width: 100%; height: 6px; border: 0; appearance: none; border-radius: 5px; overflow: hidden; }\nprogress::-webkit-progress-bar { background: #18131c; }\nprogress::-webkit-progress-value { background: var(--mint); border-radius: 5px; }\n#bagBar::-webkit-progress-value { background: var(--gold); }\n#bagBar[data-tone=\"warn\"]::-webkit-progress-value { background: var(--red); }\n.clock { font-family: Consolas, monospace; font-size: 13px; }\n#record .metrics + .hint, #queueItems { margin-top: -5px; }\n#notifications .heading { margin-bottom: 5px; }\n#notifications p { margin-top: 7px; }\n.switch { min-height: 43px; font-size: 14px; color: var(--ink); }\n.switch + .switch { border-top: 1px solid #463744; }\n.switch:has(:disabled) { opacity: .66; cursor: default; }\n.switch input {\n  appearance: none;\n  border: 1px solid #806b7c;\n  background: #493b4a;\n  border-radius: 12px;\n  width: 37px;\n  height: 22px;\n  margin: 0;\n  padding: 3px;\n  cursor: inherit;\n}\n.switch input::before {\n  content: \"\";\n  display: block;\n  border-radius: 50%;\n  width: 14px;\n  height: 14px;\n  background: #efe2dd;\n  transition: transform 140ms ease;\n}\n.switch input:checked { background: var(--mint); border-color: var(--mint); }\n.switch input:checked::before { background: #1e3930; transform: translateX(15px); }\n.source {\n  background: linear-gradient(112deg, #403039 0%, var(--card) 85%);\n  border-color: #715044;\n  gap: 7px;\n}\n.source h2 { margin-top: 3px; font-size: 16px; }\n#marketSync { border-top: 1px solid var(--line); padding-top: 8px; }\n#marketSync .heading { gap: 6px 14px; flex-wrap: wrap; }\n#marketSync .switch { flex: 1 1 auto; min-height: 44px; }\n#marketSync button { min-height: 44px; }\n#syncState { margin: 6px 0 2px; }\n.compact { font-size: 13px; flex: none; min-height: 40px; padding: 6px 10px; border-color: #976a50; color: var(--gold); }\n.primary.compact { background: var(--gold); color: #332232; border-color: var(--gold); }\nsummary { color: var(--gold); cursor: pointer; line-height: 1.55; font-size: 13px; font-weight: 600; padding-block: 9px; }\ndetails.pad { padding-block: 6px; }\ndetails[open] > .stack { margin-block: 6px 10px; }\nsummary:focus-visible { outline-offset: -2px; }\n.choice-row, .ingredient { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 10px; align-items: center; }\n.choice-row, #pickerRows > button, .ingredient, .leader { border-top: 1px solid var(--line); }\n.choice, .leader {\n  display: grid;\n  justify-content: stretch;\n  text-align: left;\n  padding: 10px 4px;\n  width: 100%;\n  gap: 3px;\n  border: 0;\n  border-radius: 0;\n  background: none;\n}\n.choice strong { color: var(--ink); font-size: 15px; }\n.choice small, .ingredient small { font-size: 12px; font-weight: 400; }\n.pick-button { font-size: 12px; padding-inline: 8px; min-width: 60px; }\n.pick-button[aria-pressed=\"true\"], #salePrices [aria-pressed=\"true\"] { border-color: var(--mint); color: var(--mint); background: #a3de9a0f; }\n#batchScale { align-items: end; }\n.ingredient { padding-block: 9px; font-size: 13px; grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.ingredient span { text-align: right; }\n.ingredient small { grid-column: 1 / -1; }\n#batchOffers .offer { border-radius: 6px; padding: 6px 9px; background: var(--field); min-height: 40px; font-weight: 400; }\n#batchOffers button.offer { border: 1px solid var(--line); }\n#batchOffers button.offer:hover { border-color: var(--gold); }\n#batchResults .actions > button { flex: 1; }\n#salePrices > button { padding-inline: 4px; }\n#levelPlans { border-top: 1px solid var(--line); padding-top: 7px; font-size: 13px; white-space: pre-line; }\nlabel:not(.switch) { display: grid; gap: 5px; font-size: 13px; }\n.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }\n.three { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }\ninput:not([type=\"checkbox\"]), select {\n  display: block;\n  padding: 9px 10px;\n  min-height: 40px;\n  font-size: 14px;\n  background: var(--field);\n  border: 1px solid #5c495b;\n  color: var(--ink);\n  border-radius: 7px;\n  width: 100%;\n  min-width: 0;\n  line-height: 1.4;\n  scroll-margin-top: 125px;\n}\ninput::placeholder { color: #aa97a7; }\ninput:not([type=\"checkbox\"])[aria-invalid=\"true\"] { border-color: var(--red); }\n.segmented { display: flex; gap: 4px; padding: 3px; background: var(--field); border-radius: 9px; }\n.segmented button { flex: 1; min-height: 36px; font-size: 13px; color: var(--muted); }\n.segmented [aria-pressed=\"true\"] { color: var(--gold); background: #4c3943; }\n.results { gap: 9px; border-color: #695143; }\n.results .metrics { margin-block: 4px; }\n.material { padding: 12px 0; border-top: 1px solid var(--line); }\n.material:last-child { padding-bottom: 0; }\n.material strong { flex: none; font-size: 13px; }\n.product-fields { display: grid; grid-template-columns: minmax(0, 1fr) 92px; gap: 10px; }\nselect { cursor: pointer; padding-right: 4px; }\n.material select { flex: none; width: 69px; font-size: 13px; padding-left: 6px; }\n.material .heading { gap: 5px; }\n.material [data-material-price] { margin: 0; border: 1px solid var(--line); }\n.dashed { border-style: dashed; background: transparent; color: var(--gold); }\n#quoteButtons button { display: grid; gap: 3px; font-size: 13px; padding: 8px 5px; }\n#quoteButtons strong { color: var(--gold); font-size: 17px; }\n#quoteButtons [data-quote=\"bid\"] strong { color: var(--mint); }\n#quoteButtons small { font-size: 12px; font-weight: 400; }\n.price-grid { display: grid; grid-template-columns: minmax(0,1.32fr) repeat(2,minmax(0,1fr)); gap: 4px; align-items: center; }\n.column-labels { font-size: 12px; color: var(--muted); margin-top: 2px; }\n.column-labels span:not(:first-child) { text-align: center; }\n.price-row, .stock-row { padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 13px; }\n.price-row:first-child, .stock-row:first-child { border-top: 1px solid var(--line); }\n.price-row button {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 1px;\n  color: var(--gold);\n  padding: 5px 3px;\n  min-height: 45px;\n  font-size: 14px;\n  border: 1px solid var(--line);\n  background: var(--field);\n}\n.price-row button:last-child { color: var(--mint); }\n.price-row button:disabled { background: none; border-color: transparent; color: var(--muted); }\n.price-row .link, .stock-row .link {\n  display: block;\n  min-height: 30px;\n  width: 100%;\n  text-align: left;\n  font-size: 13px;\n  color: var(--ink);\n  background: transparent;\n  border: 0;\n  padding: 0;\n  margin: 0;\n}\n.price-row small, .stock-row small, .stock-sources small { font-size: 11px; display: block; font-weight: 400; }\n.price-row > div { padding-right: 2px; }\n.price-row strong, .stock-row b { font-weight: 600; }\n.price-row .muted { color: var(--muted); }\n.balance h2 { color: var(--gold); font-size: 26px; letter-spacing: 0; }\n.balance { min-height: 122px; }\n.stock-sources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }\n.stock-sources > div { padding: 8px 10px; background: var(--field); border-radius: 8px; font-size: 13px; }\n.stock-sources .status { color: var(--ink); justify-content: space-between; }\n.stock-sources .status::before { display: none; }\n.stock-row .line { align-items: start; }\n.stock-row .line > div:last-child { text-align: right; flex-shrink: 0; max-width: 46%; }\n.stock-row > small { margin-top: 4px; }\n.rank-card { gap: 8px; }\n.rank-card.winner { border-color: #ac8153; background: linear-gradient(112deg, #423139, var(--card) 78%); }\n.rank-card h2 { display: block; }\n.rank-label { font-size: 13px; }\n.rank-label small { color: var(--muted); }\n.rank-price { background: var(--field); border-left: 3px solid var(--line); }\n.rank-price.selected { border-left-color: var(--gold); }\n.rank-price .rank-amount {\n  width: 100%; display: grid; text-align: left; justify-content: stretch; gap: 2px;\n  background: transparent; border: 0; padding: 8px 10px; font-size: 14px;\n}\n.rank-amount .line { flex-wrap: wrap; }\n.rank-amount .line strong { font-size: 16px; }\n.rank-rates { display: flex; gap: 3px 14px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }\n.rank-price.selected .rank-rates > :last-child { color: var(--gold); }\n.rank-card .rank-score { font-size: 17px; color: var(--gold); }\n.rank-label { flex-wrap: wrap; }\n.rank-amount strong::after { content: \" ▾\"; color: var(--muted); font-size: 13px; }\n.rank-amount[aria-expanded=true] strong::after { content: \" ▴\"; }\n.rank-amount small, .rank-formula, .rank-market { font-size: 13px; font-weight: 400; }\n.rank-amount small:not(.gold), .rank-market p { color: var(--muted); }\n.rank-formula { padding: 8px 10px; border-top: 1px solid var(--line); line-height: 1.7; }\n.rank-market { display: grid; gap: 2px; }\n.rank-market strong { font-size: 14px; }\n.rank-market p[data-tone=warn] { color: var(--red); }\n.rank-card .actions { gap: 12px; justify-content: flex-end; flex-wrap: wrap; }\n.rank-card .actions button { flex: none; }\n.rank-card .actions .remove-option { color: var(--muted); }\n.rank-card .actions > :first-child { margin-right: auto; }\n#rankLinks { justify-content: space-between; flex-wrap: wrap; }\n#rankLinks > button { flex: none; margin: 0; padding: 0; }\n.leader { grid-template-columns: minmax(3em, auto) minmax(0, 1fr) auto; gap: 10px; font-size: 13px; }\n.leader b { color: var(--muted); }\n.leader strong { text-align: right; }\n.empty-note { padding: 20px 10px; text-align: center; color: var(--muted); font-size: 13px; background: var(--field); border-radius: 8px; }\n#recipeCard { container: atlas / inline-size; }\n#atlasLayout { align-items: start; }\n#atlasLayout[data-detail] #atlasIndex { display: none; }\n#atlasIndex { container: shelf / inline-size; }\n#atlasIndex .fields, #giftFilters, #adventureFilter { gap: 6px; }\n#atlasUsesFilter { grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }\n#atlasScope { width: auto; }\n#recipeLevel { width: auto; max-width: 48%; }\n#recipeHint { font-size: 12px; }\n#atlasHelp { text-align: center; }\nkbd { padding: 1px 5px; font-family: inherit; font-size: 12px; font-weight: 600; line-height: 1.2; color: var(--gold); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; }\n.atlas-grid, .flow-inputs { display: grid; gap: 6px; grid-template-columns: repeat(4, minmax(0, 1fr)); }\n.atlas-grid > :not(.item-tile) { grid-column: 1 / -1; }\n.item-tile {\n  position: relative;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  min-width: 0;\n  padding: 8px 3px 6px;\n  font-size: 13px;\n  font-weight: 600;\n  line-height: 1.27;\n  background: linear-gradient(155deg, #ffffff08, transparent 70%), var(--field);\n  border-color: var(--line);\n  box-shadow: inset 0 1px #ffffff09, inset 0 -2px #0002;\n}\n.item-tile[aria-current], .item-tile:hover:not(:disabled) { border-color: var(--gold); box-shadow: inset 0 0 0 1px #efc77533; }\n.item-tile[aria-current] { background: color-mix(in srgb, var(--gold) 11%, var(--field)); }\n.item-emblem {\n  --tint: var(--gold);\n  position: relative;\n  display: grid;\n  place-items: center;\n  flex: none;\n  width: 36px;\n  height: 36px;\n  border: 1px solid color-mix(in srgb, var(--tint) 28%, var(--line));\n  border-radius: 9px;\n  background: radial-gradient(ellipse at 50% 75%, color-mix(in srgb, var(--tint) 18%, transparent), transparent 90%), #120f183b;\n  box-shadow: inset 0 2px 5px #10081152;\n  font-size: 17px;\n  color: var(--tint);\n}\n.item-emblem[data-hue=\"mint\"] { --tint: var(--mint); }\n.item-emblem[data-hue=\"sky\"] { --tint: #9fd5f9; }\n.item-emblem[data-hue=\"rose\"] { --tint: #ffa694; }\n.item-emblem[data-hue=\"lilac\"] { --tint: #d6b2ff; }\n.item-emblem svg { width: 25px; height: 25px; stroke-width: 1.55; color: inherit; filter: drop-shadow(0 2px 1px #1509148f); }\n.item-emblem img { width: 30px; height: 30px; object-fit: contain; image-rendering: pixelated; }\n.item-emblem b {\n  position: absolute;\n  bottom: -4px;\n  right: -8px;\n  min-width: 18px;\n  padding: 0 3px;\n  background: #160f1aeb;\n  color: #fff2d8;\n  border: 1px solid var(--line);\n  font-size: 12px;\n  line-height: 1.3;\n  border-radius: 5px;\n}\n.tile-star { position: absolute; right: 3px; top: 1px; color: var(--gold); font-size: 12px; text-shadow: 0 1px 3px #1d0f1a; }\n.tile-title { margin-top: 2px; max-width: 100%; }\n.item-tile small { margin-top: auto; font-weight: 400; font-size: 11.5px; }\n.item-tile[data-supply=\"missing\"] small { color: var(--red); }\n.item-tile[data-supply=\"ready\"] small { color: var(--mint); }\n.atlas-pager { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px; text-align: center; align-items: center; }\n.atlas-pager button { min-width: 44px; }\n#atlasPager button { font-size: 22px; line-height: 1; }\n.atlas-pager select { text-align: center; font-variant-numeric: tabular-nums; }\n.atlas-trail { gap: 5px; }\n.atlas-trail .link { margin-inline: 0; padding-inline: 2px; }\n.atlas-trail .link:first-child { flex-shrink: 1; text-align: left; justify-content: start; }\n.atlas-star[aria-pressed=\"true\"], #wr-panel .atlas-star[aria-pressed=\"true\"] { color: var(--gold); border-color: var(--gold); }\n.atlas-hero, .atlas-formula, .atlas-relations {\n  padding: 11px;\n  border: 1px solid var(--line);\n  border-radius: 10px;\n  background-color: color-mix(in srgb, var(--field) 46%, transparent);\n}\n.atlas-hero { background: linear-gradient(115deg, #e9a95f14, transparent 72%), var(--field); border-color: color-mix(in srgb, var(--gold) 23%, var(--line)); }\n.atlas-hero h2 { font-size: 17px; color: var(--gold); }\n.atlas-hero .heading { flex-wrap: wrap; }\n.atlas-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; }\n.atlas-actions .link { margin: 0; padding-inline: 5px; }\n.atlas-actions .link + .link { border-left: 1px solid var(--line); padding-left: 10px; }\n.atlas-prices { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding-block: 4px; }\n.atlas-prices > div { display: grid; gap: 2px; text-align: center; }\n.atlas-prices > div + div { border-left: 1px solid var(--line); }\n.atlas-prices strong { font-size: 14px; }\n.atlas-prices > :first-child strong { color: var(--gold); }\n.atlas-prices > :nth-child(2) strong { color: var(--mint); }\n.atlas-formula .heading { font-size: 13px; flex-wrap: wrap; }\n.recipe-flow { display: grid; grid-template-columns: minmax(0, 1fr) 23px minmax(104px, 28%); align-items: stretch; gap: 5px; }\n.flow-inputs { grid-template-columns: repeat(auto-fit, minmax(min(110px, 100%), 1fr)); }\n.recipe-flow .item-tile { container: recipe-item / inline-size; min-height: 90px; }\n.recipe-flow small { display: flex; flex-wrap: wrap; justify-content: center; margin-top: 0; font-size: 12px; line-height: 1.5; }\n@container recipe-item (max-width: 175px) {\n  .recipe-flow small { flex-direction: column; align-items: center; }\n  .recipe-flow .separator { display: none; }\n}\n.flow-arrow { align-self: center; color: var(--gold); font-size: 22px; text-align: center; }\n.recipe-flow > .item-tile { background-color: color-mix(in srgb, var(--gold) 9%, var(--field)); border-color: color-mix(in srgb, var(--gold) 48%, var(--line)); }\n.atlas-formula .actions, .travel-card .actions { gap: 6px; flex-wrap: wrap; }\n.atlas-formula .actions > button, .travel-card .actions > button { flex: 1 0 auto; min-width: 0; padding-inline: 6px; }\n.atlas-tags { display: flex; flex-wrap: wrap; gap: 6px; }\n.journal-tag { padding: 4px 9px; font-size: 13px; color: var(--mint); background: var(--field); border-color: var(--line); }\n.atlas-related { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; font-size: 13px; text-align: left; padding: 8px; background: var(--field); border-color: var(--line); }\n.choice-row .atlas-related { flex-wrap: nowrap; justify-content: flex-start; border: 0; background: transparent; padding-inline: 0; }\n.atlas-related small, .travel-line small { display: block; font-weight: 400; font-size: 12px; }\n.route-alert {\n  padding: 10px 12px;\n  text-align: left;\n  justify-content: flex-start;\n  white-space: pre-line;\n  border: 1px solid color-mix(in srgb, var(--mint) 32%, var(--line));\n  background: linear-gradient(100deg, #72c5a21a, transparent), var(--field);\n  color: var(--mint);\n  font-size: 13px;\n  line-height: 1.65;\n}\n#adventureNav { border: 1px solid var(--line); }\n#adventureNav button { min-height: 40px; }\n#adventureTools { container: travel / inline-size; background: linear-gradient(135deg, #ffce8209, transparent 55%), var(--card); }\n#adventureFilter { grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); }\n@container travel (max-width: 350px) {\n  #adventureFilter { grid-template-columns: minmax(0, 1fr); }\n}\n#adventureBody { align-items: start; }\n.travel-card { min-width: 0; }\n.travel-card .heading { flex-wrap: wrap; }\n.travel-card .heading > small { font-size: 13px; }\n.travel-card > .link { margin: 0; padding: 2px 0; justify-self: start; text-align: left; }\n.travel-line { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 13px; padding-block: 3px; }\n.travel-line + .travel-line { border-top: 1px solid var(--line); padding-top: 8px; }\n.travel-line > * { min-width: 0; }\n.travel-line > :nth-child(2) { flex: none; max-width: 46%; text-align: right; }\n.travel-line small { margin-top: 2px; line-height: 1.6; }\n.travel-line .link, .ingredient .link { display: block; text-align: left; padding-inline: 0; margin-inline: 0; max-width: 100%; white-space: normal; }\n.travel-line > .link:nth-child(2) { text-align: right; max-width: 55%; }\n.travel-label { padding-inline: 4px; color: var(--gold); }\n@container atlas (min-width: 620px) {\n  #atlasLayout[data-detail] { grid-template-columns: minmax(264px, .91fr) minmax(0, 1.15fr); gap: 18px; }\n  #atlasLayout[data-detail] #atlasIndex { display: grid; }\n}\n@container shelf (max-width: 279px) {\n  .atlas-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }\n}\n@container shelf (min-width: 530px) {\n  .atlas-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }\n  .item-tile { padding-block: 12px; }\n}\n@container atlas (max-width: 345px) {\n  .atlas-prices { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 8px; }\n  .atlas-prices > div:nth-child(3) { border-left: none; }\n}\n@container atlas (max-width: 300px) {\n  .atlas-hero, .atlas-formula, .atlas-relations { padding: 8px; }\n  .atlas-hero h2 { font-size: 15px; }\n  .recipe-flow { grid-template-columns: minmax(0, 1fr) 17px 40%; gap: 3px; }\n  .flow-inputs { gap: 4px; }\n  .item-tile { font-size: 12px; }\n  .flow-arrow { font-size: 17px; }\n}\n#guide .stack { gap: 10px; }\ndialog { padding: var(--pad); color: var(--ink); width: min(90vw, 430px); overflow: auto; font-size: 13px; }\ndialog .heading { margin-bottom: 12px; }\ndialog a { justify-content: center; min-height: 38px; }\ndialog::backdrop { background: #0e0914b0; }\n#picker[open] { display: grid; grid-template-rows: auto auto minmax(0, 1fr); max-height: min(85dvh, 660px); width: min(94vw, 460px); }\n#pickerList { min-height: 0; margin-top: 12px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }\n#pickerMore { width: 100%; }\n#pickerList .choice:focus-visible { outline-offset: -2px; }\n#toast {\n  position: fixed;\n  z-index: 3;\n  bottom: 18px;\n  left: 50%;\n  transform: translateX(-50%);\n  width: max-content;\n  max-width: 90vw;\n  padding: 10px 16px;\n  border-radius: 10px;\n  box-shadow: 0 4px 20px #180f1fcc;\n  color: #2b2028;\n  background: #ffe5b6;\n  font-size: 13px;\n  font-weight: 600;\n  pointer-events: none;\n}\n@media (max-width: 340px) {\n  .bar, nav button { gap: 4px; }\n  h1 { font-size: 16px; }\n  .bar img { width: 26px; height: 26px; }\n  .metrics { gap: 5px; }\n  .metrics > div + div { padding-left: 6px; }\n  .metrics span { font-size: 11px; }\n  .scenery { padding-right: 27%; }\n  .scenery h2 { font-size: 19px; }\n  .price-row button { font-size: 13px; }\n  .material .heading { flex-wrap: wrap; }\n  .material .heading input { flex: 1; min-width: 74px; }\n  .material .heading select { width: 61px; }\n  .material strong { font-size: 12px; }\n  .stock-sources > div { padding: 7px; }\n}\n@media (max-width: 290px) {\n  nav button { flex-direction: column; gap: 2px; font-size: 12px; padding: 6px 0; }\n  .bar img { display: none; }\n  .metrics strong { font-size: 14px; }\n  .actions { flex-direction: column; align-items: stretch; }\n  .heading { flex-wrap: wrap; }\n}\n@media (prefers-reduced-motion: reduce) {\n  *, *::before { transition: none !important; }\n}\n:host {\n  position: fixed;\n  z-index: 2147483600;\n  inset: 0 0 auto auto;\n  width: 0;\n  height: 0;\n  isolation: isolate;\n  --wr-vh: 100vh;\n  --wr-y: 0px;\n  --edge: clamp(5px, 1.2vw, 14px);\n  --safe-top: max(var(--edge), env(safe-area-inset-top, 0px));\n  --safe-bottom: max(var(--edge), env(safe-area-inset-bottom, 0px));\n  --safe-left: max(var(--edge), env(safe-area-inset-left, 0px));\n  --safe-right: max(var(--edge), env(safe-area-inset-right, 0px));\n  --free-space: calc(var(--wr-vh) - var(--safe-top) - var(--safe-bottom));\n  --panel-width: min(402px, 100vw - var(--safe-left) - var(--safe-right));\n  --pad: clamp(12px, 4vw, 16px);\n  -webkit-text-size-adjust: 100%;\n  text-size-adjust: 100%;\n}\n@supports (height: 100dvh) { :host { --wr-vh: 100dvh; } }\n#wr-launcher, #wr-panel {\n  position: fixed;\n  right: var(--safe-right);\n  pointer-events: auto;\n  box-shadow: 0 12px 42px #0f081766, 0 3px 9px #120c1680;\n}\n:host([data-side=\"left\"]) :is(#wr-launcher, #wr-panel) { right: auto; left: var(--safe-left); }\n#wr-launcher {\n  top: clamp(var(--wr-y) + var(--safe-top) + 38px, var(--anchor, var(--wr-y) + var(--wr-vh) * .75), var(--wr-y) + var(--wr-vh) - var(--safe-bottom) - 38px);\n  transform: translateY(-50%);\n  touch-action: none;\n  -webkit-user-select: none;\n  user-select: none;\n  -webkit-touch-callout: none;\n  flex-direction: column;\n  padding: 9px 6px;\n  gap: 4px;\n  background: #302431;\n  border-color: #a57a50;\n  border-radius: 13px;\n  color: var(--gold);\n  font-size: 13px;\n  letter-spacing: 1px;\n  min-width: 46px;\n}\n#wr-launcher:hover { background: #50353d; border-color: var(--gold); }\n#wr-launcher img { width: 28px; height: 28px; image-rendering: pixelated; pointer-events: none; }\n#wr-panel {\n  top: calc(var(--wr-y) + var(--safe-top));\n  height: var(--free-space);\n  max-height: 870px;\n  width: var(--panel-width);\n  background: var(--bg);\n  overflow: hidden auto;\n  -webkit-user-select: text;\n  user-select: text;\n  overscroll-behavior: contain;\n  scrollbar-width: thin;\n  scrollbar-color: #6f5364 transparent;\n  scroll-padding-top: 115px;\n  border: 1px solid #79565a;\n  border-radius: 15px;\n}\n#wr-panel .bar { gap: 4px; }\n#wr-panel .icon-button { margin-right: -3px; }\n#wr-panel .bar img { margin-right: 4px; }\n#wr-panel main { padding-inline: 12px; }\n#wr-panel :is(input, select) { scroll-margin-top: 10px; }\n#wr-panel :is(button, .button, .switch) { touch-action: manipulation; }\n#wr-panel dialog {\n  max-height: var(--free-space);\n  top: var(--wr-y);\n  overscroll-behavior: contain;\n}\n#wr-panel #picker { max-height: min(var(--free-space), 660px); }\n#wr-panel #toast {\n  left: var(--toast-x, 50vw);\n  top: var(--toast-y, 75vh);\n  bottom: auto;\n  transform: translate(-50%, -100%);\n  max-width: calc(var(--panel-width) - 30px);\n}\n#wr-panel[data-wr-narrow] .bar { gap: 2px; padding-inline: 9px; }\n#wr-panel[data-wr-narrow] .bar img { display: none; }\n#wr-panel[data-wr-narrow] .bar h1 { font-size: 16px; letter-spacing: .03em; }\n#wr-panel[data-wr-narrow] .bar:has(#exitDemo:not([hidden])) #connection { display: none; }\n#wr-panel[data-wr-narrow] .material .heading { flex-wrap: wrap; }\n#wr-panel[data-wr-narrow] .material .heading input { flex: 1; min-width: 75px; }\n#wr-panel[data-wr-narrow] .material .heading strong { font-size: 12px; max-width: 40%; }\n#wr-panel[data-wr-narrow] .stock-sources > div { padding-inline: 7px; }\n#wr-panel[data-wr-narrow] nav button { font-size: 12px; }\n@media (pointer: coarse), (max-width: 700px), (max-height: 500px) {\n  #wr-panel :is(button, .button, .switch, summary) { min-height: 44px; }\n  #wr-panel .icon-button { width: 44px; margin-right: 0; }\n  #wr-panel .link { min-width: 44px; }\n  #wr-panel .bar { padding-block: 3px; }\n  #wr-panel :is(input:not([type=\"checkbox\"]), select) { font-size: 16px; min-height: 44px; padding-inline: 7px; }\n  #wr-panel .material select { width: 74px; padding-inline: 3px; }\n  #wr-panel .material .heading { gap: 4px; }\n  #wr-panel .switch input { flex-shrink: 0; }\n  #wr-panel nav button { min-height: 52px; }\n  #wr-panel .hint { font-size: 13px; }\n  #wr-panel .rank-card .actions { gap: 5px; }\n  #wr-panel .fields > label { min-width: 0; }\n}\n#wr-panel[data-wr-short] { scroll-padding-top: 92px; }\n#wr-panel[data-wr-short] .bar { padding-block: 0; }\n#wr-panel[data-wr-short] nav button { min-height: 44px; }\n#wr-panel[data-wr-short] nav svg { display: none; }\n#wr-panel[data-wr-tiny] { scroll-padding-top: 48px; }\n#wr-panel[data-wr-tiny] header { display: flex; align-items: center; }\n#wr-panel[data-wr-tiny] .bar { order: 1; padding: 0; }\n#wr-panel[data-wr-tiny] .bar > :not(#collapse) { display: none; }\n#wr-panel[data-wr-tiny] nav { flex: 1; padding: 0; gap: 0; }\n@media (max-width: 315px) {\n  #wr-panel .bar { flex-wrap: wrap; }\n  #wr-panel .status { white-space: normal; }\n}\n:host {\n  --bg: var(--ui-window, #291f28);\n  --card: var(--ui-block, #32252e);\n  --field: var(--ui-input, #1c141b);\n  --line: var(--ui-border, #59463f);\n  --ink: var(--ui-text, #f5e1c6);\n  --muted: var(--ui-text-soft, #c3ae98);\n  --gold: var(--ui-accent, #ddb96d);\n  --mint: var(--up, #b0e888);\n  --red: var(--bad-on-wood, #ff9876);\n  --wood: var(--ui-btn, #503c32);\n  --panel-width: min(522px, 100vw - var(--safe-left) - var(--safe-right));\n  font-family: Cubic11, \"Microsoft YaHei UI\", \"PingFang SC\", sans-serif;\n}\n:host([data-variant=\"native\"]) #wr-panel {\n  right: auto;\n  --panel-width: var(--board-width);\n  top: var(--board-top);\n  left: var(--board-left);\n  height: var(--board-height);\n  max-height: none;\n  border: 2px solid var(--line);\n  border-radius: 3px;\n  box-shadow: inset 0 0 0 1px #190f18, 0 5px 0 #170d14a8, 0 12px 50px #10091275;\n  scrollbar-color: var(--wood) var(--field);\n}\n:host([data-variant=\"native\"]) #wr-panel[data-wr-phone] {\n  border-radius: 0;\n  box-shadow: none;\n  padding-top: env(safe-area-inset-top, 0px);\n}\n#wr-panel[data-wr-phone] :is(.bar img, #wr-resize),\n#wr-panel:not([data-wr-phone]) #wr-back { display: none; }\n#wr-panel[data-wr-phone] #wr-back { margin: 0 6px 0 0; padding: 0; min-height: 44px; font-size: 15px; }\n#wr-panel:not([data-wr-phone]) .bar { cursor: move; user-select: none; touch-action: none; }\n#wr-panel .bar img { pointer-events: none; }\n#wr-panel #wr-reset { margin: 0; }\n#wr-resize {\n  position: fixed;\n  left: calc(var(--board-left) + var(--board-width) - 21px);\n  top: calc(var(--board-top) + var(--board-height) - 21px);\n  width: 19px;\n  height: 19px;\n  background: linear-gradient(135deg, transparent 55%, var(--gold) 56% 61%, transparent 62% 72%, var(--gold) 73% 78%, transparent 79%);\n  cursor: nwse-resize;\n  touch-action: none;\n}\n#wr-launcher { background: var(--card); border: 2px solid var(--wood); border-radius: 4px; }\n#wr-panel main { max-width: 1040px; margin-inline: auto; container: pages / inline-size; }\n#wr-panel .bar { background: var(--card); padding-block: 4px; border-bottom: 1px solid var(--line); }\n#wr-panel h1 { color: var(--gold); font-size: 17px; }\n#wr-panel #collapse { color: var(--gold); }\n#wr-panel nav { background: var(--field); padding: 0; gap: 0; }\n#wr-panel nav button { min-height: 46px; flex-direction: row; gap: 6px; border-radius: 0; }\n#wr-panel nav button + button { border-left: 1px solid var(--line); }\n#wr-panel nav button[aria-selected=\"true\"] { background: var(--wood); color: var(--ink); }\n#wr-panel[data-wr-narrow] nav svg { display: none; }\n.card, .segmented, .stock-sources > div, .empty-note, dialog, #toast, button, .button,\ninput:not([type=\"checkbox\"]), select { border-radius: 2px; box-shadow: none; }\n.card, .switch + .switch, input:not([type=\"checkbox\"]), select { border-color: var(--line); }\n.stack, section { gap: 10px; }\n.stack.small-gap, .source { gap: 6px; }\n.source, .rank-card.winner, .results {\n  background: var(--card);\n  border-color: var(--wood);\n  box-shadow: inset 3px 0 var(--gold);\n}\nbutton:not(.rank-amount, .link, .icon-button, .shortcut, .primary, .choice, .leader, .offer, .item-tile, .atlas-related, .journal-tag, .route-alert, nav button, .segmented button, .price-row button) {\n  background: var(--wood);\n  color: var(--ink);\n  border-color: var(--line);\n  box-shadow: inset 0 1px #ffffff15, inset 0 -2px #170f1880;\n}\nbutton:not(.primary, :disabled):hover { background-color: var(--wood); filter: brightness(1.12); }\n.primary { color: #271822; background: var(--gold); border-color: var(--gold); }\n.segmented [aria-pressed=\"true\"] { background: var(--wood); color: var(--ink); }\n#wr-panel .pick-button[aria-pressed=\"true\"], #wr-panel #salePrices [aria-pressed=\"true\"] { color: var(--mint); border-color: currentColor; }\n.scenery { min-height: 96px; border-top: 2px solid var(--wood); }\n.scenery h2, .scenery .eyebrow { color: #ffe3b3; }\nprogress { border-radius: 1px; }\nprogress::-moz-progress-bar { background: var(--mint); }\n@container pages (min-width: 680px) {\n  section { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }\n  #watchPane > :is(#welcome, #overview), #planPane .source, #recipeCard, #batchEditor,\n  #salePane > :is(.source, .segmented, #bookCard), #worthPane > :last-child, #rankRows { grid-column: 1 / -1; }\n  #rankRows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }\n  #adventurePane > *, #routeAlert { grid-column: 1 / -1; }\n  #adventureBody { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n  #adventureBody > :not(article), #adventureBody > :only-child { grid-column: 1 / -1; }\n  #rankPane > .hint, #rankMore, #rankRows .empty-note, #recipeRows .empty-note,\n  #rankPane:has(#skillLeaders[hidden]) > .source { grid-column: 1 / -1; }\n  #rankPane:has(#skillLeaders[hidden]) .fields { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); }\n  .scenery { padding-block: 12px; }\n}",
+const platform = createUserscriptPanel("<svg class=\"symbols\" aria-hidden=\"true\" xmlns=\"http://www.w3.org/2000/svg\">\n    <symbol id=\"fire\" viewBox=\"0 0 24 24\"><path d=\"M12 2c1 6-6 7-4 12-2-1-3-3-3-4-5 12 14 17 15 5 .4-5-3-10-8-13Z\"/><path d=\"M10 21c-2-4 2-5 3-8 3 3 3 6 1 8\"/></symbol>\n    <symbol id=\"route\" viewBox=\"0 0 24 24\"><path d=\"m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2ZM9 3v16m6-14v16\"/></symbol>\n    <symbol id=\"hammer\" viewBox=\"0 0 24 24\"><path d=\"m14 11-9 10-3-3 10-9m-3-3 4-4 5 2 4 4-4 4-4-4-2 1Z\"/></symbol>\n    <symbol id=\"coins\" viewBox=\"0 0 24 24\"><ellipse cx=\"9\" cy=\"6\" rx=\"7\" ry=\"3\"/><path d=\"M2 6v4c0 2 3 3 6 3m8-7v3M2 10v4c0 2 2 3 5 3\"/><circle cx=\"16\" cy=\"15.5\" r=\"6\"/><path d=\"M16 14v3\"/></symbol>\n    <symbol id=\"bell\" viewBox=\"0 0 24 24\"><path d=\"M5 9a7 7 0 1 1 14 0v4l2 4H3l2-4zm5 11q2 3 4 0\"/></symbol>\n    <symbol id=\"bag\" viewBox=\"0 0 24 24\"><path d=\"M9 5V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1m-5 0h4a6 6 0 0 1 6 6v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-9a6 6 0 0 1 6-6ZM8 21v-7h8v7m-6-11h4\"/></symbol>\n    <symbol id=\"help\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M9 9a3 3 0 1 1 5 2.2c-1 .7-2 1-2 2.3M12 17h.01\"/></symbol>\n    <symbol id=\"arrow\" viewBox=\"0 0 24 24\"><path d=\"M4 12h16m-6-6 6 6-6 6\"/></symbol>\n    <symbol id=\"out\" viewBox=\"0 0 24 24\"><path d=\"M5 19 19 5M8 5h11v11\"/></symbol>\n    <symbol id=\"close\" viewBox=\"0 0 24 24\"><path d=\"m6 6 12 12M18 6 6 18\"/></symbol>\n    <symbol id=\"watch\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"14\" r=\"8\"/><path d=\"M12 10v4l3 1M10 2h4m-2 0v4m7 2 2-2\"/></symbol>\n    <symbol id=\"plus\" viewBox=\"0 0 24 24\"><path d=\"M4 12h16M12 4v16\"/></symbol>\n    <symbol id=\"rank\" viewBox=\"0 0 24 24\"><path d=\"M3 20h18M5 16v-5h3v5m3 0V5h3v11m3 0V8h3v8\"/></symbol>\n    <symbol id=\"compass\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"m16 8-2.5 5.5L8 16l2.5-5.5ZM12 1v3m0 16v3M1 12h3m16 0h3\"/></symbol>\n  </svg>\n  <header>\n    <div class=\"bar\">\n      <img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAABqklEQVR42mNkwAHUJJT+MwwicOvFPUZs4kwMQxwMeQ+w4Eo2odrmg8qhqxkY/mNLTqNJaKABIzHJxkGMA84+8OoH1R3RUosoYGqaCRd+q6+eHC2FBmcphAvQOtkwaNkixJcjKbp2mGDSGk1CQ6IUolpSQQZIyYYogJSc1CNOjCahwVkKIVdY1AM/R2NgtCLDBVxmZWIV35M2HcGeyY5Qn044OX1edAjO5jVhxGrOaBIa0kkIOdlkHroAZ0+3M8CqBldyMjfGnlROnkWUhOYMP0ZLoaGVhMyNf2CNSlzJBkVv2Uw428gH0aaajiM5oZRaSEmrWgApTO9yIdQYf0OI7x9NQkOgFEJONsjJAxdATjbIAKWkwlHxVeNIfiju2XJytBQa/D0yp7kVWBWdwxF9xABcSQLZTGQ1xNj1Yf3+0SQ0OJOQQKAj2Qa9uXAPzhYxUCLbnLQiSzh7Vt/x0SQ0PJrTuJIHsjglyQk52ZCanEaT0KAqhf4oytPN4qpF0WTr7bJtG01CgycJMeCYZqVncsKVtNriliKKy/sPGUanWQd9Ehpd7DGahEgHANtakCKSj5PQAAAAAElFTkSuQmCC\" alt=\"\" width=\"32\" height=\"32\">\n      <h1>荒野手札</h1>\n      <span id=\"connection\" class=\"status\" role=\"status\">连接中</span>\n      <button class=\"link\" id=\"exitDemo\" hidden>退出示例</button>\n      <button id=\"helpOpen\" class=\"icon-button\" aria-label=\"使用说明\" title=\"使用说明\"><svg><use href=\"#help\"/></svg></button>\n      <button id=\"collapse\" class=\"icon-button\" aria-label=\"收起手札\" title=\"收起手札（Esc）\" hidden><svg><use href=\"#close\"/></svg></button>\n    </div>\n    <nav role=\"tablist\" aria-label=\"助手工具\">\n      <button role=\"tab\" id=\"tab-watch\" aria-controls=\"watchPane\" aria-selected=\"true\"><svg><use href=\"#fire\"/></svg>挂机</button>\n      <button role=\"tab\" id=\"tab-plan\" aria-controls=\"planPane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#route\"/></svg>规划</button>\n      <button role=\"tab\" id=\"tab-batch\" aria-controls=\"batchPane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#hammer\"/></svg>合成表</button>\n      <button role=\"tab\" id=\"tab-sale\" aria-controls=\"salePane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#coins\"/></svg>市场</button>\n      <button role=\"tab\" id=\"tab-worth\" aria-controls=\"worthPane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#bag\"/></svg>身家</button>\n      <button role=\"tab\" id=\"tab-rank\" aria-controls=\"rankPane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#rank\"/></svg>对比</button>\n      <button role=\"tab\" id=\"tab-adventure\" aria-controls=\"adventurePane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#compass\"/></svg>冒险</button>\n    </nav>\n  </header>\n  <main>\n    <section role=\"tabpanel\" id=\"watchPane\" aria-labelledby=\"tab-watch\">\n      <article id=\"welcome\" class=\"card\">\n        <div class=\"scenery\">\n          <span class=\"overline\">WILDREACH IDLE</span>\n          <h2 id=\"welcomeTitle\">正在寻找游戏</h2>\n        </div>\n        <div class=\"pad stack\">\n          <p id=\"welcomeHint\">切换到游戏标签页，助手就会自动连接。</p>\n          <div class=\"actions\">\n            <a href=\"https://cn.wildreachidle.com/\" target=\"_blank\" rel=\"noreferrer\" class=\"button primary\" id=\"openGame\">打开游戏<svg><use href=\"#out\"/></svg></a>\n            <button id=\"enterDemo\">体验示例</button>\n          </div>\n        </div>\n      </article>\n      <article id=\"overview\" class=\"card\" hidden>\n        <div class=\"scenery\">\n          <span class=\"status\" id=\"jobState\"></span>\n          <h2 id=\"jobName\"></h2>\n          <p id=\"skill\"></p>\n        </div>\n        <div class=\"pad stack\">\n          <p id=\"jobNote\" class=\"hint\" hidden></p>\n          <div class=\"stack small-gap\" id=\"step\">\n            <div class=\"line\"><span>单次进度</span><strong id=\"stepTime\"></strong></div>\n            <progress id=\"stepBar\" aria-label=\"单次工作进度\" max=\"1\"></progress>\n          </div>\n          <div class=\"metrics\">\n            <div><span>理论次数 / 时</span><strong id=\"speed\"></strong></div>\n            <div><span id=\"leftLabel\">剩余次数</span><strong id=\"left\"></strong></div>\n            <div><span>预计完成</span><strong id=\"finish\" class=\"gold\"></strong></div>\n          </div>\n          <div class=\"line divided\"><span>工作队列</span><strong id=\"queue\"></strong></div>\n          <p id=\"queueItems\" class=\"hint\" hidden></p>\n          <p id=\"timingHint\" class=\"hint\"></p>\n        </div>\n      </article>\n      <button id=\"routeAlert\" class=\"card route-alert\" hidden></button>\n      <article id=\"record\" class=\"card pad stack\" hidden>\n        <div class=\"heading\">\n          <h2><svg><use href=\"#watch\"/></svg>本次记录</h2>\n          <span class=\"clock\" id=\"sessionTime\"></span>\n          <button class=\"link\" id=\"resetSession\" title=\"从当前余额重新计算\">重新计时</button>\n        </div>\n        <div class=\"metrics\">\n          <div><span>银币余额</span><strong id=\"silver\"></strong></div>\n          <div><span>银币增减</span><strong id=\"delta\"></strong></div>\n          <div><span>折合 / 时</span><strong id=\"hourly\"></strong></div>\n        </div>\n        <p class=\"hint\" id=\"sessionHint\"></p>\n        <div class=\"stack small-gap divided\">\n          <div class=\"line\"><span class=\"inline\"><svg><use href=\"#bag\"/></svg>背包</span><strong id=\"bagCount\"></strong></div>\n          <progress id=\"bagBar\" aria-label=\"背包使用率\" max=\"1\"></progress>\n        </div>\n      </article>\n      <article id=\"shortcuts\" class=\"card pad\">\n        <h2>随手算</h2>\n        <p class=\"hint\">点「体验示例」试用合成表、行情和技能排行。</p>\n        <button class=\"shortcut\" data-goto=\"plan\"><svg><use href=\"#route\"/></svg>采集与升级时间<svg><use href=\"#arrow\"/></svg></button>\n        <button class=\"shortcut\" data-goto=\"batch\"><svg><use href=\"#hammer\"/></svg>制作缺料与成本<svg><use href=\"#arrow\"/></svg></button>\n        <button class=\"shortcut\" data-goto=\"sale\"><svg><use href=\"#coins\"/></svg>市场税后利润<svg><use href=\"#arrow\"/></svg></button>\n        <button class=\"shortcut\" data-goto=\"worth\"><svg><use href=\"#bag\"/></svg>身家与库存明细<svg><use href=\"#arrow\"/></svg></button>\n        <button class=\"shortcut\" data-goto=\"rank\"><svg><use href=\"#rank\"/></svg>赚钱、升级与换装<svg><use href=\"#arrow\"/></svg></button>\n      </article>\n      <article class=\"card pad\" id=\"notifications\">\n        <div class=\"heading\">\n          <h2><svg><use href=\"#bell\"/></svg>挂机提醒</h2>\n          <button class=\"link\" id=\"testAlert\">发送测试</button>\n        </div>\n        <label class=\"switch\">停工或回到待机<input type=\"checkbox\" role=\"switch\" data-alert=\"stop\"></label>\n        <label class=\"switch\">背包装满<input type=\"checkbox\" role=\"switch\" data-alert=\"full\"></label>\n        <label class=\"switch\">当前技能升级<input type=\"checkbox\" role=\"switch\" data-alert=\"level\"></label>\n        <p class=\"hint\" id=\"alertHint\">可以收起侧栏，请保持游戏标签页打开。浏览器休眠时提醒可能延迟。</p>\n      </article>\n    </section>\n\n    <section role=\"tabpanel\" id=\"planPane\" aria-labelledby=\"tab-plan\" hidden>\n      <article class=\"card pad source stack\">\n        <div class=\"heading\">\n          <div><p class=\"eyebrow\">规划项目</p><h2 id=\"planTitle\">采集或制作</h2></div>\n          <button class=\"primary compact\" id=\"pickPlan\">选择项目</button>\n        </div>\n        <p class=\"hint\" id=\"planFacts\"></p>\n        <button class=\"route-alert\" id=\"planRoute\" hidden></button>\n        <button class=\"compact\" id=\"planNext\" hidden></button>\n        <div id=\"planFromGame\" class=\"stack small-gap divided\" hidden>\n          <div class=\"heading\">\n            <div><p class=\"eyebrow\" id=\"planSource\"></p><h2 id=\"selectionName\"></h2></div>\n            <button class=\"compact\" id=\"usePlan\" disabled>用这个</button>\n          </div>\n          <p class=\"hint\" id=\"selectionInfo\"></p>\n          <div id=\"levelPlans\" class=\"stack small-gap\" hidden></div>\n        </div>\n      </article>\n      <article class=\"card pad stack\">\n        <div class=\"heading\"><h2>想攒到多少？</h2><button class=\"link\" data-reset=\"plan\">重置</button></div>\n        <div class=\"fields\">\n          <label><span id=\"planTargetLabel\">目标总数（含已有）</span><input data-bind=\"plan.target\" inputmode=\"numeric\" data-type=\"count\" placeholder=\"例如 100\"></label>\n          <label><span id=\"planOwnedLabel\">现在已有</span><input data-bind=\"plan.owned\" inputmode=\"numeric\" data-type=\"count\"></label>\n        </div>\n        <p class=\"hint\" id=\"planExample\">例如已有 20 件，想攒到 100 件，就再做 80 件。</p>\n        <details id=\"planAdvanced\">\n          <summary>手动调整速度和经验</summary>\n          <div class=\"stack\">\n            <label>项目名称<input data-bind=\"plan.name\" maxlength=\"50\" placeholder=\"例如开采铜矿\"></label>\n            <div class=\"segmented\" aria-label=\"计算方式\" role=\"group\">\n              <button data-mode=\"rate\" aria-pressed=\"true\">按时产</button>\n              <button data-mode=\"turn\" aria-pressed=\"false\">按单次</button>\n            </div>\n            <label id=\"rateInputs\">每小时产量<input data-bind=\"plan.rate\" inputmode=\"decimal\" data-type=\"decimal\" data-positive placeholder=\"如 720\"></label>\n            <div class=\"fields\" id=\"turnInputs\" hidden>\n              <label>单次耗时（秒）<input data-bind=\"plan.seconds\" inputmode=\"decimal\" data-type=\"decimal\" data-positive placeholder=\"如 5\"></label>\n              <label>单次产出<input data-bind=\"plan.perTurn\" inputmode=\"numeric\" data-type=\"count\" data-positive></label>\n            </div>\n            <div class=\"fields\">\n              <label>每小时可得经验<input data-bind=\"plan.xpRate\" inputmode=\"decimal\" data-type=\"decimal\" data-positive placeholder=\"例如 6000\"></label>\n              <label>升级还差经验<input data-bind=\"plan.xpNeed\" inputmode=\"decimal\" data-type=\"decimal\" placeholder=\"只影响升级时间\"></label>\n            </div>\n            <button id=\"useSkill\" hidden></button>\n          </div>\n        </details>\n      </article>\n      <article class=\"card pad results stack\">\n        <div class=\"line\"><h2>预计用时</h2><strong id=\"planTime\" class=\"big\"></strong></div>\n        <div class=\"line\"><span>目标还差</span><strong id=\"planGap\"></strong></div>\n        <div class=\"line\"><span>现在开始，约完成于</span><strong id=\"planEnd\"></strong></div>\n        <div class=\"line\"><span>期间可得经验</span><strong id=\"planXP\"></strong></div>\n        <div class=\"line\"><span>升到下一级用时</span><strong id=\"planLevel\"></strong></div>\n        <p class=\"hint\" id=\"planHint\"></p>\n      </article>\n    </section>\n\n    <section role=\"tabpanel\" id=\"batchPane\" aria-labelledby=\"tab-batch\" hidden>\n      <article class=\"card pad stack\" id=\"recipeCard\">\n        <div class=\"heading\">\n          <h2><svg><use href=\"#hammer\"/></svg>合成图鉴</h2>\n          <button class=\"link\" id=\"openPicks\">查看自选</button>\n        </div>\n        <div id=\"atlasLayout\" class=\"stack\">\n          <div id=\"atlasIndex\" class=\"stack small-gap\">\n            <input type=\"search\" id=\"recipeSearch\" placeholder=\"搜物品、材料、技能或怪物\" aria-label=\"搜索合成图鉴\" maxlength=\"60\" enterkeyhint=\"search\">\n            <div class=\"segmented\" role=\"group\" aria-label=\"图鉴目录\">\n              <button data-shelf=\"craft\" aria-pressed=\"true\">配方</button>\n              <button data-shelf=\"all\" aria-pressed=\"false\">物品</button>\n              <button data-shelf=\"stars\" aria-pressed=\"false\">收藏</button>\n              <button data-shelf=\"recent\" aria-pressed=\"false\">最近</button>\n            </div>\n            <div id=\"atlasFilters\" class=\"fields\">\n              <select aria-label=\"制作技能\" id=\"recipeSkill\"></select>\n              <select aria-label=\"制作条件\" id=\"recipeScope\"><option value=\"all\">全部等级</option><option value=\"eligible\">等级可做</option><option value=\"ready\">现料够做</option><option value=\"next\">即将解锁</option></select>\n            </div>\n            <div class=\"heading\">\n              <small id=\"recipeHint\" role=\"status\"></small>\n              <select id=\"recipeLevel\" aria-label=\"等级段\"></select>\n            </div>\n            <div class=\"atlas-pager\" id=\"atlasPager\">\n              <button class=\"compact\" id=\"atlasPrev\" aria-label=\"上一页\">‹</button>\n              <select id=\"atlasPage\" aria-label=\"跳到第几页\"></select>\n              <button class=\"compact\" id=\"atlasNext\" aria-label=\"下一页\">›</button>\n            </div>\n            <div id=\"recipeRows\" class=\"atlas-grid\"></div>\n            <p id=\"atlasHelp\" class=\"hint\">点物品查来源和用途。电脑悬停按 <kbd>R</kbd> 查配方，按 <kbd>U</kbd> 查用途。</p>\n          </div>\n          <div id=\"atlasDetail\" class=\"stack\" hidden>\n            <div id=\"atlasTop\" class=\"stack\"></div>\n            <div id=\"atlasUsesFilter\" class=\"fields\" hidden>\n              <input type=\"search\" id=\"atlasFind\" placeholder=\"搜成品或技能\" aria-label=\"在用途中搜索成品或技能\" maxlength=\"60\" enterkeyhint=\"search\">\n              <select id=\"atlasScope\" aria-label=\"用途条件\">\n                <option value=\"all\">全部用途</option><option value=\"eligible\">等级可做</option><option value=\"ready\">现料够做</option><option value=\"next\">即将解锁</option>\n              </select>\n            </div>\n            <div id=\"atlasResults\" class=\"stack\"></div>\n          </div>\n        </div>\n        <button class=\"compact\" id=\"resumeBatch\" hidden>继续上次试算</button>\n      </article>\n      <article id=\"batchSelection\" class=\"card pad source stack\" hidden>\n        <div class=\"heading\">\n          <div><p class=\"eyebrow\" id=\"batchLabel\"></p><h2 id=\"batchTitle\"></h2></div>\n          <button class=\"compact\" id=\"backRecipes\">换配方</button>\n        </div>\n        <div class=\"fields\" id=\"batchScale\">\n          <label>制作几次<input id=\"batchTurns\" value=\"1\" inputmode=\"numeric\" data-type=\"count\" data-positive></label>\n          <button id=\"useStock\" class=\"compact\"></button>\n        </div>\n        <p class=\"hint\" id=\"batchFacts\"></p>\n        <button class=\"route-alert\" id=\"batchRoute\" hidden></button>\n        <div id=\"ingredientList\"></div>\n      </article>\n      <article id=\"batchResults\" class=\"card pad results stack\" hidden>\n        <div class=\"line\"><h2>整批成本</h2><strong class=\"big\" id=\"batchTotal\"></strong></div>\n        <div class=\"line\"><span>平均每件成本</span><strong id=\"batchUnit\"></strong></div>\n        <div class=\"line\"><span>只买缺少的材料</span><strong id=\"batchPurchase\"></strong></div>\n        <p class=\"hint\" id=\"batchHint\"></p>\n        <div class=\"stack small-gap divided\" id=\"batchOffers\"></div>\n        <button class=\"primary\" id=\"toSale\" disabled>试算其他售价<svg><use href=\"#arrow\"/></svg></button>\n        <div class=\"actions\"><button class=\"compact\" id=\"planBatch\">按这批规划</button><button class=\"compact\" id=\"compareBatch\">加入对比</button></div>\n      </article>\n      <details class=\"card pad\" id=\"batchEditor\">\n        <summary>手动填写或修改配方</summary>\n        <div class=\"stack\">\n          <div id=\"batchFromGame\" class=\"stack small-gap\">\n            <div class=\"heading\">\n              <div><p class=\"eyebrow\">游戏中正在查看</p><h2 id=\"batchSource\"></h2></div>\n              <button class=\"compact\" id=\"useBatch\" disabled>用这个</button>\n            </div>\n            <p class=\"hint\" id=\"batchInfo\"></p>\n          </div>\n          <div class=\"heading\"><h2>整批用料</h2><button class=\"link\" data-reset=\"batch\">重置</button></div>\n          <div class=\"product-fields\">\n            <label>产物名称<input data-bind=\"batch.name\" maxlength=\"50\" placeholder=\"如铜锭\"></label>\n            <label>品级<select data-bind=\"batch.rarity\" data-grade-select></select></label>\n          </div>\n          <div class=\"fields\">\n            <label>这批做出几件<input data-bind=\"batch.output\" inputmode=\"numeric\" data-type=\"count\" data-positive></label>\n            <label>整批制作费（银）<input data-bind=\"batch.fee\" inputmode=\"decimal\" data-type=\"money\"></label>\n          </div>\n          <p class=\"hint\">已有材料也计入成本。免费填 0，留空表示待报价。</p>\n          <button class=\"compact\" id=\"priceMaterials\" disabled>按左一补齐材料价</button>\n          <div id=\"materials\"></div>\n          <button id=\"addMaterial\" class=\"dashed\"><svg><use href=\"#plus\"/></svg>添加材料</button>\n          <div class=\"heading divided\" id=\"optionEditor\"><h2><svg><use href=\"#rank\"/></svg>手动对比参数</h2></div>\n          <div class=\"fields\">\n            <label>技能<input data-bind=\"batch.skill\" maxlength=\"24\" placeholder=\"如锻造\"></label>\n            <label>整批耗时（秒）<input data-bind=\"batch.seconds\" data-type=\"decimal\" data-positive inputmode=\"decimal\" placeholder=\"对比时需要\"></label>\n            <label>整批经验<input data-bind=\"batch.experience\" data-type=\"decimal\" inputmode=\"decimal\" placeholder=\"升级对比用\"></label>\n            <label>缺价时的售价<input data-bind=\"batch.salePrice\" data-type=\"count\" data-positive inputmode=\"numeric\" placeholder=\"选填，整数银币\"></label>\n          </div>\n          <p class=\"hint\">比较时优先套用行情，缺价时使用手填价。无材料的采集可移除材料行，费用填 0。</p>\n          <button class=\"compact\" id=\"saveOption\">保存手填方案并对比</button>\n        </div>\n      </details>\n    </section>\n\n    <section role=\"tabpanel\" id=\"salePane\" aria-labelledby=\"tab-sale\" hidden>\n      <article class=\"card pad source stack\">\n        <div class=\"heading\">\n          <h2 id=\"marketName\">市场行情</h2>\n          <button class=\"primary compact\" id=\"pickSale\">选物品试算</button>\n        </div>\n        <p class=\"hint\" id=\"marketInfo\"></p>\n        <div id=\"marketSync\" hidden>\n          <div class=\"heading\">\n            <label class=\"switch\">后台读行情<input type=\"checkbox\" role=\"switch\" id=\"marketAuto\" aria-describedby=\"syncHint\"></label>\n            <button class=\"compact\" id=\"marketOnce\" aria-describedby=\"syncState\">读取一次</button>\n          </div>\n          <p class=\"hint\" id=\"syncState\" role=\"status\"></p>\n          <p class=\"hint\" id=\"syncHint\">开启后，游戏在前台时每 5 分钟查询一次市场目录。无需开市场，不会下单。</p>\n        </div>\n        <div id=\"quoteButtons\" class=\"fields\" hidden>\n          <button data-quote=\"ask\"><span>左一 · 最低卖价</span><strong id=\"askPrice\"></strong><small id=\"askQty\"></small></button>\n          <button data-quote=\"bid\"><span>右一 · 最高收购</span><strong id=\"bidPrice\"></strong><small id=\"bidQty\"></small></button>\n        </div>\n        <button id=\"useTicket\" hidden></button>\n      </article>\n      <div class=\"segmented\" role=\"group\" aria-label=\"市场工具\">\n        <button data-market-page=\"book\" aria-pressed=\"true\" id=\"bookTab\">行情簿</button>\n        <button data-market-page=\"calculator\" aria-pressed=\"false\">售价试算</button>\n      </div>\n      <article id=\"bookCard\" class=\"card pad stack\">\n        <div class=\"heading\">\n          <h2>本机行情</h2>\n          <button class=\"link\" id=\"importPrices\">导入</button>\n          <input type=\"file\" id=\"priceFile\" accept=\".json,application/json\" aria-label=\"导入本站行情文件\" hidden>\n          <button class=\"link\" id=\"exportPrices\">导出</button>\n          <button class=\"link\" id=\"clearPrices\">清空</button>\n        </div>\n        <input id=\"bookSearch\" type=\"search\" aria-label=\"搜索行情\" placeholder=\"搜索商品、品级或强化等级\" maxlength=\"60\">\n        <p class=\"hint\" id=\"bookTip\"></p>\n        <div class=\"price-grid column-labels\"><span>商品 / 记录时间</span><span>左一 · 卖</span><span>右一 · 收</span></div>\n        <div id=\"bookRows\"></div>\n        <button class=\"dashed\" id=\"bookMore\" hidden>显示更多</button>\n        <p class=\"hint\">点击价格试算。「总」是挂单总量，不是一档量；「×」是详情中的一档量。未分级列表价仅作普通未强化参考，行情满 24 小时不再套用。</p>\n      </article>\n      <article class=\"card pad stack\" data-calculator hidden>\n        <div class=\"heading\"><h2 id=\"saleTitle\">出售试算</h2><button class=\"link\" data-reset=\"sale\">重置</button></div>\n        <p id=\"saleChoice\" class=\"hint\">点「选物品试算」或在行情簿中点价格。</p>\n        <button id=\"saleReference\" class=\"route-alert\" hidden></button>\n        <div class=\"fields\" id=\"salePrices\" hidden>\n          <button class=\"compact\" data-sale-side=\"ask\"></button>\n          <button class=\"compact\" data-sale-side=\"bid\"></button>\n        </div>\n        <div class=\"fields\">\n          <label>每件卖多少银<input data-bind=\"sale.price\" inputmode=\"numeric\" data-type=\"count\" data-positive placeholder=\"可改价试算\"></label>\n          <label>出售数量<input data-bind=\"sale.quantity\" inputmode=\"numeric\" data-type=\"count\" data-positive></label>\n          <label>成本怎么算<select id=\"saleBasis\"></select></label>\n          <label>这批总成本（银）<input data-bind=\"sale.cost\" inputmode=\"decimal\" data-type=\"money\" placeholder=\"可直接改总价\"></label>\n        </div>\n        <p class=\"hint\" id=\"saleDepth\"></p>\n        <details id=\"saleAdvanced\">\n          <summary>修改商品、品级或回收价</summary>\n          <div class=\"stack\">\n            <div class=\"product-fields\">\n              <label>商品名称<input data-bind=\"sale.name\" maxlength=\"50\" placeholder=\"如铜锭\"></label>\n              <label>品级<select data-bind=\"sale.rarity\" data-grade-select></select></label>\n            </div>\n            <label>商人回收单价（银）<input data-bind=\"sale.merchant\" inputmode=\"decimal\" data-type=\"money\" placeholder=\"未知时可补填\"></label>\n          </div>\n        </details>\n      </article>\n      <article class=\"card pad results stack\" data-calculator hidden>\n        <div class=\"line\"><h2>税后净利润</h2><strong class=\"big\" id=\"profit\"></strong></div>\n        <div class=\"metrics\">\n          <div><span>保本单价</span><strong id=\"breakEven\"></strong></div>\n          <div><span>单件净利</span><strong id=\"unitProfit\"></strong></div>\n          <div><span>成本回报率</span><strong id=\"roi\"></strong></div>\n        </div>\n        <div class=\"line divided\"><span>成交总额</span><strong id=\"gross\"></strong></div>\n        <div class=\"line\"><span>卖方税（3%）</span><strong id=\"tax\"></strong></div>\n        <div class=\"line\"><span>税后实收</span><strong id=\"net\"></strong></div>\n        <div class=\"line divided\"><span id=\"merchantLabel\">商人每件回收</span><strong id=\"merchantUnit\"></strong></div>\n        <div class=\"line\"><span>整批卖给商人</span><strong id=\"merchantTotal\"></strong></div>\n        <div class=\"line\"><span>走市场多赚</span><strong id=\"vsMerchant\"></strong></div>\n        <p class=\"hint\" id=\"saleHint\"></p>\n      </article>\n    </section>\n    <section role=\"tabpanel\" id=\"worthPane\" aria-labelledby=\"tab-worth\" hidden>\n      <article class=\"card\">\n        <div class=\"scenery balance\">\n          <span class=\"eyebrow\">已知身家 · 银币</span>\n          <h2 id=\"worthTotal\">—</h2>\n          <p id=\"worthSummary\">等待读取当前角色的库存</p>\n        </div>\n        <div class=\"pad stack\">\n          <div class=\"segmented\" role=\"group\" aria-label=\"库存估值方式\">\n            <button data-worth-side=\"bid\" aria-pressed=\"true\">右一估值</button>\n            <button data-worth-side=\"ask\" aria-pressed=\"false\">左一挂售</button>\n            <button data-worth-side=\"merchant\" aria-pressed=\"false\">商人回收</button>\n          </div>\n          <div class=\"metrics\">\n            <div><span>银币余额</span><strong id=\"worthSilver\"></strong></div>\n            <div><span>物品估值</span><strong id=\"worthGoods\"></strong></div>\n            <div><span>缺价种类</span><strong id=\"worthMissing\"></strong></div>\n          </div>\n          <div class=\"line divided\"><span>右一已知深度内可卖</span><strong id=\"worthLiquid\"></strong></div>\n          <p class=\"hint\" id=\"worthHint\"></p>\n        </div>\n      </article>\n      <article class=\"card pad stack\">\n        <div class=\"heading\"><h2>本次库存快照</h2><button class=\"link\" id=\"clearInventory\">清空快照</button></div>\n        <div class=\"stock-sources\" id=\"stockSources\"></div>\n        <p class=\"hint\" id=\"stockHint\"></p>\n      </article>\n      <article class=\"card pad stack\">\n        <div class=\"heading\"><h2>库存分析</h2><button class=\"link\" data-goto=\"sale\" id=\"toBook\">查看行情</button></div>\n        <div class=\"segmented\" role=\"group\" aria-label=\"库存分析方式\">\n          <button data-stock-mode=\"detail\" aria-pressed=\"true\">物品明细</button>\n          <button data-stock-mode=\"bank\" aria-pressed=\"false\">仓库出售</button>\n        </div>\n        <input id=\"stockSearch\" type=\"search\" aria-label=\"搜索库存\" placeholder=\"搜索物品、品级或存放处\" maxlength=\"60\">\n        <div id=\"bankSummary\" class=\"stack small-gap\" hidden>\n          <div class=\"heading\"><strong class=\"gold\" id=\"bankNet\"></strong><button class=\"link\" id=\"bankVerify\" hidden>核对一档量</button></div>\n          <p class=\"hint\" id=\"bankHint\"></p>\n        </div>\n        <div id=\"stockRows\"></div>\n        <button class=\"dashed\" id=\"stockMore\" hidden>显示更多</button>\n      </article>\n    </section>\n    <section role=\"tabpanel\" id=\"rankPane\" aria-labelledby=\"tab-rank\" hidden>\n      <article class=\"card pad source stack\">\n        <div class=\"heading\"><h2 id=\"rankTitle\">收益对比</h2><small id=\"rankCount\"></small></div>\n        <div class=\"segmented\" role=\"group\" aria-label=\"比较指标\">\n          <button data-rank-mode=\"profit\" aria-pressed=\"true\">最赚钱</button>\n          <button data-rank-mode=\"upgrade\" aria-pressed=\"false\">经验多</button>\n          <button data-rank-mode=\"gear\" aria-pressed=\"false\">换装</button>\n        </div>\n        <div id=\"gearFilters\" class=\"stack small-gap\" hidden>\n          <div class=\"fields\">\n            <label>部位或工具<select id=\"gearSlot\"></select></label>\n            <label>目标强化<select id=\"gearTarget\"></select></label>\n            <label>看哪项提升<select id=\"gearMetric\"></select></label>\n            <label>排序方式<select id=\"gearOrder\"></select></label>\n            <label>筛选范围<select id=\"gearScope\"><option value=\"better\">可穿且提升</option><option value=\"all\">全部对照</option></select></label>\n            <label>预算（银）<input id=\"gearBudget\" type=\"text\" inputmode=\"numeric\" data-type=\"count\" maxlength=\"20\" placeholder=\"不限\"></label>\n            <label id=\"gearWorkField\" hidden>用来做什么<select id=\"gearWork\"></select></label>\n            <label id=\"gearSaleField\" hidden>产物卖给谁<select id=\"gearSale\"><option value=\"merchant\">商人回收</option><option value=\"bid\">右一即卖</option><option value=\"ask\">左一挂售</option></select></label>\n          </div>\n          <div class=\"gear-search\">\n            <input type=\"search\" id=\"gearSearch\" aria-label=\"筛选装备或品级\" placeholder=\"搜索装备、品级\" maxlength=\"50\">\n            <button class=\"link\" id=\"gearWallet\">按余额</button>\n          </div>\n          <p id=\"gearCurrent\" class=\"hint\"></p>\n          <div class=\"heading\"><small id=\"gearStatus\"></small><button id=\"gearVerify\" class=\"link\" hidden>核对一档量</button></div>\n          <details class=\"gear-guide\">\n            <summary>怎么看换装、强化和回本？</summary>\n            <p class=\"hint\">↑ 为已计属性提升，⇄ 有取舍或换流派，锁为等级不足。默认只排同系可用项目；「全部对照」可查看其他流派和未解锁装备。性价比按所选属性每千银的提升计算。</p>\n            <p class=\"hint\">现有规格取普通、库存、在穿下一强及市场卖单。按左一买成品或买料，已有底装不折价，普料自制只估普通品，不计工时、随机品级或旧装残值。左一不足不进推荐，待核仅供参考。</p>\n            <p class=\"hint\">强化按无保护、失败归零估算平均花费，含普通料和银币，不是保底。理论普攻 DPS 计攻速、副手和混穿，不计命中率、敌防、弹药、技能、护符和特殊触发。</p>\n            <p class=\"hint\">选工具后再选日常工作和卖法。回本时间 = 换装花费 ÷ 每小时多赚的银币。按完整批次计算，适用时计每次额外获得 1 件的概率，假定行情和增益不变。</p>\n          </details>\n        </div>\n        <div class=\"stack small-gap\" id=\"workFilters\">\n          <div class=\"segmented\" id=\"experienceModes\" role=\"group\" aria-label=\"经验排名方式\" hidden>\n            <button data-xp-mode=\"balanced\" aria-pressed=\"true\">综合成本</button>\n            <button data-xp-mode=\"speed\" aria-pressed=\"false\">只看经验</button>\n          </div>\n          <div class=\"fields\">\n            <label>对比范围<select id=\"rankScope\"><option value=\"eligible\">等级可做</option><option value=\"ready\">现料够做</option><option value=\"picks\">我的自选</option></select></label>\n            <label>技能<select id=\"rankSkill\"></select></label>\n            <label>产物卖给谁<select id=\"sellSide\"><option value=\"bid\">右一 · 即卖</option><option value=\"ask\">左一 · 挂售</option><option value=\"merchant\">商人回收</option></select></label>\n            <label>排名成本<select id=\"rankBasis\"><option value=\"direct\">左一直购</option><option value=\"scratch\">从零制作</option></select></label>\n            <label id=\"levelGoal\" hidden>升到几级<input id=\"targetLevel\" data-type=\"count\" data-positive inputmode=\"numeric\" placeholder=\"默认下一级\"></label>\n            <label id=\"xpGoal\" hidden>还需经验<input id=\"targetXP\" data-type=\"decimal\" data-positive inputmode=\"decimal\" placeholder=\"如 1000\"></label>\n            <label id=\"incomeField\" hidden>赚银速度（银/分）<input id=\"rankIncome\" data-type=\"money\" data-positive inputmode=\"decimal\"></label>\n          </div>\n          <p id=\"rankProgress\" class=\"hint\" hidden></p>\n          <p class=\"hint\" id=\"rankHint\"></p>\n          <div class=\"actions\" id=\"rankLinks\">\n            <button class=\"link\" id=\"rankRecipes\">去合成表选配方</button>\n            <button class=\"link\" id=\"rankVerify\" hidden>核对当前报价</button>\n            <button class=\"link\" id=\"rankMarket\">去市场读行情</button>\n          </div>\n          <div id=\"rankFallback\" class=\"stack small-gap divided\" hidden>\n            <button class=\"compact\" id=\"captureOption\"></button>\n            <button class=\"link\" id=\"rankFillXP\" hidden></button>\n          </div>\n        </div>\n      </article>\n      <details id=\"skillLeaders\" class=\"card pad\" hidden open>\n        <summary>各技能最高时薪 · 点选查看</summary>\n        <div id=\"rankSummary\"></div>\n      </details>\n      <div class=\"stack\" id=\"rankRows\"></div>\n      <button class=\"dashed\" id=\"rankMore\" hidden>显示更多</button>\n      <p class=\"hint\" id=\"workNote\">直购按左一买材料。从零制作按左一买基础原料，逐级制作半成品，经验只计目标技能，含同技能的前置制作。即卖量和商人总价按所选排名方案的产量计算。卖方税按同种产物成交总额的 3% 向下取整，商人免税。先看近 1 天，成交不足 10 件时扩至近 3 天。在售量达到同期成交量的一半提示偏多，达到全部提示饱和。</p>\n    </section>\n    <section role=\"tabpanel\" id=\"adventurePane\" aria-labelledby=\"tab-adventure\" hidden>\n      <div class=\"segmented\" id=\"adventureNav\" role=\"group\" aria-label=\"冒险工具\">\n        <button data-adventure=\"route\" aria-pressed=\"true\">顺路</button>\n        <button data-adventure=\"gift\" aria-pressed=\"false\">送礼</button>\n        <button data-adventure=\"quest\" aria-pressed=\"false\">委托</button>\n        <button data-adventure=\"fight\" aria-pressed=\"false\">出战</button>\n        <button data-adventure=\"book\" aria-pressed=\"false\">刷书</button>\n      </div>\n      <article id=\"adventureTools\" class=\"card pad stack small-gap\">\n        <div class=\"heading\"><h2 id=\"adventureTitle\"></h2><small class=\"gold\" id=\"adventureCount\"></small></div>\n        <div class=\"fields\" id=\"adventureFilter\">\n          <input type=\"search\" id=\"adventureSearch\" aria-label=\"筛选冒险目标\" maxlength=\"50\">\n          <select id=\"adventureChoice\" aria-label=\"选择冒险目标\"></select>\n        </div>\n        <div class=\"fields\" id=\"giftFilters\" hidden>\n          <select aria-label=\"送礼策略\" id=\"giftMode\"><option value=\"budget\">买礼最省</option><option value=\"fast\">尽快达标</option><option value=\"stock\">库存优先</option></select>\n          <select aria-label=\"好感目标\" id=\"giftTarget\"><option value=\"\">下一门槛</option><option value=\"20\">相识 · 15</option><option value=\"60\">友好 · 40</option><option value=\"120\">亲近 · 60</option><option value=\"150\">缘分 · 75</option><option value=\"180\">满好感 · 90</option></select>\n        </div>\n        <div class=\"segmented\" id=\"questFilters\" role=\"group\" aria-label=\"按奖励找委托\" hidden>\n          <button data-reward=\"all\" aria-pressed=\"true\">全部</button><button data-reward=\"speed\">永久加速</button><button data-reward=\"recipe\">配方</button><button data-reward=\"item\">物品</button>\n        </div>\n        <label class=\"switch\" id=\"wageFilter\" hidden>计入这段时间本可赚的银币<input id=\"bookWage\" type=\"checkbox\" role=\"switch\" checked></label>\n        <p class=\"hint\" id=\"adventureHint\"></p>\n      </article>\n      <div id=\"adventureBody\" class=\"stack\"></div>\n    </section>\n  </main>\n  <template id=\"materialRow\">\n    <div class=\"material stack small-gap\">\n      <div class=\"heading\">\n        <input data-field=\"name\" placeholder=\"材料名称\" aria-label=\"材料名称\" maxlength=\"50\">\n        <select data-grade-select aria-label=\"材料品级\"></select>\n        <strong data-short></strong>\n        <button class=\"icon-button\" data-remove aria-label=\"移除材料\" title=\"移除材料\"><svg><use href=\"#close\"/></svg></button>\n      </div>\n      <div class=\"fields three\">\n        <label>已有<input data-field=\"have\" inputmode=\"numeric\" data-type=\"count\"></label>\n        <label>整批所需<input data-field=\"need\" inputmode=\"numeric\" data-type=\"count\" data-positive placeholder=\"数量\"></label>\n        <label>单价<input data-field=\"price\" inputmode=\"decimal\" data-type=\"money\" placeholder=\"待填\"></label>\n      </div>\n      <button class=\"link\" data-material-price hidden></button>\n    </div>\n  </template>\n  <dialog id=\"picker\" aria-labelledby=\"pickerTitle\">\n    <div class=\"heading\"><h2 id=\"pickerTitle\"></h2><button id=\"pickerClose\" class=\"icon-button\" aria-label=\"关闭选择\"><svg><use href=\"#close\"/></svg></button></div>\n    <input type=\"search\" id=\"pickerSearch\" placeholder=\"输入名称或技能\" aria-label=\"搜索项目或物品\" maxlength=\"60\" autofocus>\n    <div id=\"pickerList\">\n      <div id=\"pickerRows\"></div>\n      <button class=\"dashed\" id=\"pickerMore\" hidden>显示更多</button>\n    </div>\n  </dialog>\n  <dialog id=\"guide\" aria-labelledby=\"guideTitle\">\n    <div class=\"heading\"><h2 id=\"guideTitle\">使用手札</h2><button id=\"helpClose\" class=\"icon-button\" aria-label=\"关闭说明\" autofocus><svg><use href=\"#close\"/></svg></button></div>\n    <div class=\"stack\">\n      <p>安装后刷新荒野放置，进入角色并使用简体中文。</p>\n      <p><b>挂机</b>　提醒默认关闭。停工或待机持续约 2 秒才提醒，手动暂停不提醒。开启后可发送测试。</p>\n      <p><b>规划</b>　点「选择项目」，选采集或制作，再改目标数量。也可以直接按升到下一级规划。</p>\n      <p><b>市场</b>　油猴版默认后台读取行情，可在市场页关闭。左一是最低卖价，右一是最高收购价，打开商品详情可补充一档量。</p>\n      <p><b>合成表</b>　搜物品并点图标，查看配方与用途。电脑悬停物品按 R 看来源，按 U 看用途。点材料继续追溯，点星标收藏。筛等级段或直接跳页，选好配方就能试算、规划或对比。</p>\n      <p><b>冒险</b>　「顺路」匹配当前工作和队列；「委托」按奖励反查居民；「送礼」比较左一成本或库存机会成本。已接交付优先预留，仓库里的物品要取出才算达标。</p>\n      <p><b>出战与刷书</b>　出战页自动检查装备、命中和四槽补给。战斗中按本页击杀与库存变化估算刷书成本；掉率是概率，不是保底。</p>\n      <p><b>售价试算</b>　点「选物品试算」，切换左一或右一，也可以改售价。总成本可以按配方、买入价或手填计算。</p>\n      <p><b>身家</b>　「角色直读」自动统计库存。「画面识别」需打开背包、未筛选的仓库和角色装备页，转移物品后请重新查看。</p>\n      <p><b>对比</b>　「最赚钱」按每小时净收益排序。「经验多」可按每分钟实得经验排序，也可把补赚净亏损的时间计入总耗时。净收益为正表示盈利，为负表示亏损。</p>\n      <p><b>换装</b>　在「对比 → 换装」选部位或工具，点卡片展开买、做、强化的开销；选工具还能按工作算回本。身家页的「仓库出售」会先扣锁定和委托预留，再比较商人和右一到手。</p>\n      <p><b>唱片封面</b>　在自己的封面编辑页点模板栏「导入」，选图后预览 22×22 配色。点「填入封面」后可撤销，保存和刻录由你确认。</p>\n      <button id=\"guideDemo\">体验示例</button>\n      <a href=\"https://cn.wildreachidle.com/legal/zh-Hans/rules.html\" target=\"_blank\" rel=\"noreferrer\">查看官方游戏规则<svg><use href=\"#out\"/></svg></a>\n    </div>\n  </dialog>\n  <dialog id=\"clearDialog\" aria-labelledby=\"clearTitle\">\n    <div class=\"stack\">\n      <h2 id=\"clearTitle\">确认清空？</h2>\n      <p id=\"clearMessage\"></p>\n      <div class=\"actions\"><button id=\"cancelClear\" autofocus>取消</button><button id=\"confirmClear\" class=\"primary\">确认清空</button></div>\n    </div>\n  </dialog>\n  <div id=\"toast\" role=\"status\" hidden></div>",
+":host {\n  all: initial;\n  color-scheme: dark;\n  --bg: #1d1721;\n  --card: #2b222e;\n  --field: #211b26;\n  --line: #4e3e4b;\n  --gold: #ffce82;\n  --ink: #fff1dd;\n  --muted: #c3afbb;\n  --mint: #91e2ba;\n  --red: #ffa294;\n  --pad: clamp(12px, 4vw, 18px);\n  font: 14px/1.55 \"Segoe UI\", \"Microsoft YaHei UI\", \"PingFang SC\", system-ui, sans-serif;\n  font-variant-numeric: tabular-nums;\n  background: var(--bg);\n  color: var(--ink);\n  overflow-wrap: anywhere;\n  scrollbar-width: thin;\n  scrollbar-color: #5c4a5a var(--bg);\n}\n* { box-sizing: border-box; }\n[hidden], .symbols { display: none !important; }\nbody, h1, h2, p { margin: 0; }\nbody { max-width: 540px; margin: auto; }\nsvg {\n  width: 18px;\n  height: 18px;\n  flex: none;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.8;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  pointer-events: none;\n}\nh1 { font-size: 18px; letter-spacing: .08em; white-space: nowrap; margin-right: auto; }\nh2 { font-size: 15px; letter-spacing: .025em; }\nstrong, b { font-weight: 650; }\nbutton, input, select, .button { color: inherit; font: inherit; }\nbutton, a, .switch { cursor: pointer; -webkit-tap-highlight-color: transparent; }\nbutton, a, h2, .inline, .heading, .bar, .status, .line, .switch, .actions, nav {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\nbutton, .button {\n  justify-content: center;\n  min-height: 42px;\n  padding: 7px 12px;\n  border: 1px solid #67515a;\n  border-radius: 8px;\n  background: #3b303e;\n  line-height: 1.4;\n  font-weight: 600;\n  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;\n}\nbutton:disabled { opacity: .52; cursor: default; }\nbutton:hover:not(:disabled), .button:hover { background-color: #4e3b47; border-color: #987562; }\nbutton:active:not(:disabled), .button:active { filter: brightness(.9); }\na { color: var(--gold); text-decoration: none; }\na:not(.button):hover { text-decoration: underline; }\n:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }\n.primary {\n  background: var(--gold);\n  border-color: var(--gold);\n  box-shadow: inset 0 -2px #e59c50;\n  color: #332232;\n}\n.primary:hover:not(:disabled) { background-color: #ffe0a0; border-color: #ffe0a0; }\n.link, .icon-button, nav button, .shortcut, .segmented button {\n  background: none;\n  border: 0;\n  padding: 0;\n}\n.icon-button { width: 38px; min-height: 38px; flex: none; color: var(--muted); margin-right: -7px; }\n.icon-button svg { width: 20px; height: 20px; }\n.link {\n  min-height: 36px;\n  padding: 4px 7px;\n  margin: -5px -7px -5px 0;\n  font-size: 13px;\n  color: var(--gold);\n  flex: none;\n}\nheader {\n  position: sticky;\n  top: 0;\n  z-index: 2;\n  background: var(--bg);\n  border-bottom: 1px solid var(--line);\n}\n.bar { padding: 10px var(--pad) 7px; }\n.bar img { image-rendering: pixelated; }\n.status {\n  gap: 6px;\n  font-weight: 600;\n  font-size: 12px;\n  line-height: 1.5;\n  color: var(--muted);\n  white-space: nowrap;\n}\n.status::before {\n  content: \"\";\n  width: 7px;\n  height: 7px;\n  border-radius: 50%;\n  background: currentColor;\n  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 10%, transparent);\n}\nnav { padding: 0 6px; gap: 2px; }\nnav button { min-height: 54px; flex: 1; flex-direction: column; gap: 4px; color: var(--muted); border-radius: 6px 6px 0 0; font-size: 13px; white-space: nowrap; }\nnav button[aria-selected=\"true\"] {\n  background: linear-gradient(transparent, #ffbb7013);\n  color: var(--gold);\n  box-shadow: inset 0 -2px var(--gold);\n}\nmain { padding: 14px clamp(10px, 3.4vw, 16px) 18px; }\nsection, .stack { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }\n.small-gap { gap: 7px; }\n.card, dialog {\n  border: 1px solid var(--line);\n  border-radius: 13px;\n  background-color: var(--card);\n  box-shadow: 0 3px 6px #110d151f;\n  overflow: clip;\n}\n.pad { padding: var(--pad); }\n.heading, .line, .switch { justify-content: space-between; }\n.heading > :first-child, .line > * { min-width: 0; }\n.heading > :first-child { margin-right: auto; }\nh2 svg, .shortcut svg:first-child { color: var(--gold); }\n.hint, .line > span, .metrics span, .clock, label, small { color: var(--muted); }\n.hint { font-size: 12px; line-height: 1.65; }\n.gold, .big, #guide b { color: var(--gold); }\n[data-tone=\"good\"] { color: var(--mint); }\n[data-tone=\"warn\"] { color: var(--red); }\n[data-tone=\"gold\"] { color: var(--gold); }\n.actions > * { flex: 1; }\n.divided { border-top: 1px solid var(--line); padding-top: 12px; }\n.line { font-size: 13px; }\n.line > strong { text-align: right; font-size: 14px; }\n.line > .big { font-size: 21px; line-height: 1.3; max-width: 70%; }\n.metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }\n.metrics > div + div { padding-left: 10px; border-left: 1px solid var(--line); }\n.metrics span, .metrics strong { display: block; }\n.metrics span { font-size: 12px; }\n.metrics strong { font-size: clamp(15px, 4.5vw, 18px); margin-top: 4px; line-height: 1.35; }\n.scenery {\n  padding: 17px 33% 15px var(--pad);\n  min-height: 110px;\n  display: flex;\n  flex-direction: column;\n  justify-content: center;\n  align-items: start;\n  gap: 5px;\n  background: linear-gradient(90deg, #2b2130 2%, #2b2130d9 39%, #2b213000 82%),\n    url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNjAgNTIiIHNoYXBlLXJlbmRlcmluZz0iY3Jpc3BFZGdlcyI+CiAgPGRlZnM+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9InNreSIgeDI9IjAiIHkyPSIxIj4KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iIzUwMzQ1NCIvPgogICAgICA8c3RvcCBvZmZzZXQ9Ii41MSIgc3RvcC1jb2xvcj0iI2M0NjM2NyIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNmZmJhNjQiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgICA8ZyBpZD0iZmlyIj4KICAgICAgPHBhdGggZD0iTTAgMGgxdjNoMXYyaDF2MUgydjJoMnYySDJ2MWgxdjJoMnYySDF2M0gwdi0zaC00di0yaDJ2LTJoMXYtMWgtMlY4aDJWNmgtMVY1aDFWM2gxWiIvPgogICAgPC9nPgogICAgPHBhdGggaWQ9InN0YXIiIGQ9Ik0wIDBoMXYxaDF2MUgxdjFIMFYyaC0xVjFoMVoiLz4KICA8L2RlZnM+CiAgPHBhdGggZmlsbD0idXJsKCNza3kpIiBkPSJNMCAwaDE2MHY1MkgweiIvPgogIDxnIGZpbGw9IiNmZmRkYTAiPgogICAgPHVzZSBocmVmPSIjc3RhciIgeD0iODkiIHk9IjkiLz48dXNlIGhyZWY9IiNzdGFyIiB4PSIxNDgiIHk9IjYiLz4KICAgIDxwYXRoIGQ9Ik03MCAxMmgxdjFoLTF6bTUtOGgxdjFoLTF6bTI0IDNoMXYxaC0xem05IDVoMXYxaC0xem0xNC05aDF2MWgtMXptMTggN2gxdjFoLTF6bTE0IDVoMXYxaC0xeiIvPgogIDwvZz4KICA8cGF0aCBmaWxsPSIjZjk5NzY0IiBkPSJNMTIxIDExaDEwdjFoMnYyaDJ2MmgxdjEwaC0xdjJoLTJ2MmgtMnYxaC0xMHYtMWgtMnYtMmgtMnYtMmgtMVYxNmgxdi0yaDJ2LTJoMnoiLz4KICA8cGF0aCBmaWxsPSIjZmZlMjk0IiBkPSJNMTIyIDEzaDh2MWgydjJoMXYyaDF2NmgtMXYyaC0xdjJoLTJ2MWgtOHYtMWgtMnYtMmgtMXYtMmgtMXYtNmgxdi0yaDF2LTJoMnoiLz4KICA8cGF0aCBmaWxsPSIjZTU5MDgwIiBkPSJNOTIgMTZoNXYtMWg3djFoNXYxSDkyem0zOSA0aDl2LTFoOXYxaDV2MWgtMjN6bS02MCAzaDEwdi0xaDh2MWg5djFINzF6Ii8+CiAgPHBhdGggZmlsbD0iI2ZmZDk5MCIgZD0iTTEwNiAyMmgxMXYxaC0xMXptMzItN2g4djFoLTh6bS0yIDEwaDEwdjFoLTEweiIvPgogIDxwYXRoIGZpbGw9IiM4MTUwNjYiIGQ9Ik00MCAzMmgxOHYtNGg4di0zaDZ2LTJoNHYtMmg0di0yaDZ2M2g0djNoNnYzaDV2LTNoNHYtMmg0di0zaDN2LTJoM3YtMmgzdjNoM3YzaDJ2MmgzdjJoM3YyaDR2Mmg3di00aDV2LTRoM3YtMmg1djNoN3YyOUg0MHoiLz4KICA8cGF0aCBmaWxsPSIjZWRhYzgyIiBkPSJNMTA0IDI0aDJ2LTJoM3YtMmgzdi0yaDN2LTJoM3YzaDN2M2gydjJoLTN2LTFoLTN2LTJoLTJ2MmgtNHYyaC0zdi0xeiIvPgogIDxwYXRoIGZpbGw9IiM1MTQxNWQiIGQ9Ik0zMiAzOWgyNnYtNGgxMnYtNGg5di0zaDR2LTNoNHYtM2g0djNoNHYyaDR2Mmg0djJoN3YyaDZ2Mmg3di0yaDV2LTNoNHYtMmg0di0yaDJ2LTNoM3YtMmgydi0zaDN2LTJoM3YyaDN2M2gzdjNoM3YyaDJ2MjZIMzJ6Ii8+CiAgPHBhdGggZmlsbD0iI2MzODE4NSIgZD0iTTEzNiAyNmgydi0zaDN2LTJoMnYtM2gzdi0yaDN2MmgzdjNoM3YzaC00di0yaC0ydi0xaC0ydjJoLTN2LTFoLTJ2M2gtMnYxeiIvPgogIDxwYXRoIGZpbGw9IiMzODQ1NTYiIGQ9Ik0wIDQ0aDU2di03aDMxdi0yaDd2LTJoOXYxaDV2Mmg2djJoMTB2LTJoNXYtMWg2di0yaDExdi0yaDE0djIxSDB6Ii8+CiAgPGcgZmlsbD0iIzM0NDU1NSI+CiAgICA8dXNlIGhyZWY9IiNmaXIiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDkxIDI0KSBzY2FsZSguOCkiLz4KICAgIDx1c2UgaHJlZj0iI2ZpciIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoOTggMjIpIHNjYWxlKC44KSIvPgogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxMDQgMjYpIHNjYWxlKC43KSIvPgogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxMTAgMjkpIHNjYWxlKC41KSIvPgogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxMzggMjYpIHNjYWxlKC42KSIvPgogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxNDQgMjMpIHNjYWxlKC44KSIvPgogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxNTIgMjIpIHNjYWxlKC45KSIvPgogIDwvZz4KICA8cGF0aCBmaWxsPSIjNWM2ZDc5IiBkPSJNOTUgMzhoNTR2MTBIOTV6Ii8+CiAgPHBhdGggZmlsbD0iI2M1ODU3MiIgZD0iTTExMCAzOGgyM3YxaC0yM3ptNiAyaDEzdjFoLTEzem0tMiAyaDEwdjFoLTEwem0xMSAxaDR2MWgtNHptLTYgMmg0djFoLTR6Ii8+CiAgPGcgZmlsbD0iIzIzMzQzZSI+CiAgICA8cGF0aCBkPSJNMCAzN2g3MHYtMmg5djFoNnYyaDh2MWg1djJoNnYxaDZ2Mmg0djJoMTF2LTFoNXYtMmg0di0zaDh2LTJoN3YtM2gxMXYxN0gweiIvPgogICAgPHVzZSBocmVmPSIjZmlyIiB4PSI3OSIgeT0iMjAiLz48dXNlIGhyZWY9IiNmaXIiIHg9Ijg5IiB5PSIyMyIvPjx1c2UgaHJlZj0iI2ZpciIgeD0iMTAyIiB5PSIzMCIvPgogICAgPHVzZSBocmVmPSIjZmlyIiB4PSIxNDUiIHk9IjI0Ii8+PHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxNTQgMTMpIHNjYWxlKDEuNikiLz4KICAgIDx1c2UgaHJlZj0iI2ZpciIgeD0iMTU5IiB5PSIxOCIvPgogIDwvZz4KICA8cGF0aCBmaWxsPSIjMjcyNDMzIiBkPSJNMCA0M2g3OHYyaDd2LTFoOHYxaDZ2MmgxMXYtMWgxMnYxaDh2LTJoMTV2LTJoMTV2OUgweiIvPgogIDxwYXRoIGZpbGw9IiM3ZTQ4NDciIGQ9Ik0xMjQgNDVoMTh2MWg0djFoLTI0di0xaDJ6Ii8+CiAgPHBhdGggZmlsbD0iI2ZmYmQ2OSIgZD0iTTEyOSA0NXYtMmgxdi0yaDF2LTJoMXYtMmgxdi0yaDJ2MmgxdjJoMXYyaDF2MmgxdjJ6Ii8+CiAgPHBhdGggZmlsbD0iI2JiNTg1MiIgZD0iTTEzNSAzNWg1djJoMXYyaDF2MmgxdjJoMXYyaC01di0yaC0xdi0yaC0xdi0yaC0xdi0yaC0xeiIvPgogIDxwYXRoIGZpbGw9IiM2MTM1NDciIGQ9Ik0xMzIgNDV2LTJoMXYtMmgxdi0yaDF2MmgxdjJoMXYyeiIvPgogIDxwYXRoIGZpbGw9IiNlMDZiNGYiIGQ9Ik0xMTggNDNoMXYtMmgxdi0yaDF2M2gxdjFoMXYyaC01eiIvPgogIDxwYXRoIGZpbGw9IiNmZmRlN2IiIGQ9Ik0xMTkgNDNoMXYtMWgxdjFoMXYyaC0zem0yLTZoMXYxaC0xem0tMy0yaDF2MWgtMXoiLz4KICA8cGF0aCBmaWxsPSIjZTc5MDU0IiBkPSJNMTE3IDQ1aDd2MWgtN3ptLTIgMmg2djFoLTZ6bTcgMWg0djFoLTR6Ii8+CiAgPGcgZmlsbD0iIzIwMWUyYiI+CiAgICA8dXNlIGhyZWY9IiNmaXIiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDk2IDI5KSBzY2FsZSgxLjI1KSIvPgogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxNTAgMjQpIHNjYWxlKDEuOCkiLz4KICAgIDx1c2UgaHJlZj0iI2ZpciIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMTU4IDI5KSBzY2FsZSgxLjMpIi8+CiAgPC9nPgo8L3N2Zz4K\") right bottom / cover no-repeat;\n  border-bottom: 1px solid var(--line);\n  text-shadow: 0 1px 3px #201423;\n}\n.scenery h2 { font-size: 21px; line-height: 1.35; }\n.scenery .status { font-size: 13px; }\n.scenery p { color: #f5dcca; font-size: 12px; }\n.overline, .eyebrow { color: var(--gold); font-weight: 650; font-size: 12px; letter-spacing: .06em; }\n.overline { font: 600 11px/1.6 Consolas, monospace; letter-spacing: .12em; }\n#welcome .pad > p { font-size: 13px; color: #e5d2cc; }\n#shortcuts { padding-bottom: 6px; }\n#shortcuts p { margin: 4px 0 10px; }\n.shortcut { width: 100%; min-height: 46px; border-top: 1px solid var(--line); border-radius: 0; }\n.shortcut svg:last-child { margin-left: auto; width: 16px; color: var(--muted); }\n.shortcut:hover { color: var(--gold); }\nprogress { display: block; width: 100%; height: 6px; border: 0; appearance: none; border-radius: 5px; overflow: hidden; }\nprogress::-webkit-progress-bar { background: #18131c; }\nprogress::-webkit-progress-value { background: var(--mint); border-radius: 5px; }\n#bagBar::-webkit-progress-value { background: var(--gold); }\n#bagBar[data-tone=\"warn\"]::-webkit-progress-value { background: var(--red); }\n.clock { font-family: Consolas, monospace; font-size: 13px; }\n#record .metrics + .hint, #queueItems { margin-top: -5px; }\n#notifications .heading { margin-bottom: 5px; }\n#notifications p { margin-top: 7px; }\n.switch { min-height: 43px; font-size: 14px; color: var(--ink); }\n.switch + .switch { border-top: 1px solid #463744; }\n.switch:has(:disabled) { opacity: .66; cursor: default; }\n.switch input {\n  appearance: none;\n  border: 1px solid #806b7c;\n  background: #493b4a;\n  border-radius: 12px;\n  width: 37px;\n  height: 22px;\n  margin: 0;\n  padding: 3px;\n  cursor: inherit;\n}\n.switch input::before {\n  content: \"\";\n  display: block;\n  border-radius: 50%;\n  width: 14px;\n  height: 14px;\n  background: #efe2dd;\n  transition: transform 140ms ease;\n}\n.switch input:checked { background: var(--mint); border-color: var(--mint); }\n.switch input:checked::before { background: #1e3930; transform: translateX(15px); }\n.source {\n  background: linear-gradient(112deg, #403039 0%, var(--card) 85%);\n  border-color: #715044;\n  gap: 7px;\n}\n.source h2 { margin-top: 3px; font-size: 16px; }\n#marketSync { border-top: 1px solid var(--line); padding-top: 8px; }\n#marketSync .heading { gap: 6px 14px; flex-wrap: wrap; }\n#marketSync .switch { flex: 1 1 auto; min-height: 44px; }\n#marketSync button { min-height: 44px; }\n#syncState { margin: 6px 0 2px; }\n.compact { font-size: 13px; flex: none; min-height: 40px; padding: 6px 10px; border-color: #976a50; color: var(--gold); }\n.primary.compact { background: var(--gold); color: #332232; border-color: var(--gold); }\nsummary { color: var(--gold); cursor: pointer; line-height: 1.55; font-size: 13px; font-weight: 600; padding-block: 9px; }\ndetails.pad { padding-block: 6px; }\ndetails[open] > .stack { margin-block: 6px 10px; }\nsummary:focus-visible { outline-offset: -2px; }\n.choice-row, .ingredient { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 10px; align-items: center; }\n.choice-row, #pickerRows > button, .ingredient, .leader { border-top: 1px solid var(--line); }\n.choice, .leader {\n  display: grid;\n  justify-content: stretch;\n  text-align: left;\n  padding: 10px 4px;\n  width: 100%;\n  gap: 3px;\n  border: 0;\n  border-radius: 0;\n  background: none;\n}\n.choice strong { color: var(--ink); font-size: 15px; }\n.choice small, .ingredient small { font-size: 12px; font-weight: 400; }\n.pick-button { font-size: 12px; padding-inline: 8px; min-width: 60px; }\n.pick-button[aria-pressed=\"true\"], #salePrices [aria-pressed=\"true\"] { border-color: var(--mint); color: var(--mint); background: #a3de9a0f; }\n#batchScale { align-items: end; }\n.ingredient { padding-block: 9px; font-size: 13px; grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.ingredient span { text-align: right; }\n.ingredient small { grid-column: 1 / -1; }\n#batchOffers .offer { border-radius: 6px; padding: 6px 9px; background: var(--field); min-height: 40px; font-weight: 400; }\n#batchOffers button.offer { border: 1px solid var(--line); }\n#batchOffers button.offer:hover { border-color: var(--gold); }\n#batchResults .actions > button { flex: 1; }\n#salePrices > button { padding-inline: 4px; }\n#levelPlans { border-top: 1px solid var(--line); padding-top: 7px; font-size: 13px; white-space: pre-line; }\nlabel:not(.switch) { display: grid; gap: 5px; font-size: 13px; }\n.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }\n.three { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }\ninput:not([type=\"checkbox\"]), select {\n  display: block;\n  padding: 9px 10px;\n  min-height: 40px;\n  font-size: 14px;\n  background: var(--field);\n  border: 1px solid #5c495b;\n  color: var(--ink);\n  border-radius: 7px;\n  width: 100%;\n  min-width: 0;\n  line-height: 1.4;\n  scroll-margin-top: 125px;\n}\ninput::placeholder { color: #aa97a7; }\ninput:not([type=\"checkbox\"])[aria-invalid=\"true\"] { border-color: var(--red); }\n.segmented { display: flex; gap: 4px; padding: 3px; background: var(--field); border-radius: 9px; }\n.segmented button { flex: 1; min-height: 36px; font-size: 13px; color: var(--muted); }\n.segmented [aria-pressed=\"true\"] { color: var(--gold); background: #4c3943; }\n.results { gap: 9px; border-color: #695143; }\n.results .metrics { margin-block: 4px; }\n.material { padding: 12px 0; border-top: 1px solid var(--line); }\n.material:last-child { padding-bottom: 0; }\n.material strong { flex: none; font-size: 13px; }\n.product-fields { display: grid; grid-template-columns: minmax(0, 1fr) 92px; gap: 10px; }\nselect { cursor: pointer; padding-right: 4px; }\n.material select { flex: none; width: 69px; font-size: 13px; padding-left: 6px; }\n.material .heading { gap: 5px; }\n.material [data-material-price] { margin: 0; border: 1px solid var(--line); }\n.dashed { border-style: dashed; background: transparent; color: var(--gold); }\n#quoteButtons button { display: grid; gap: 3px; font-size: 13px; padding: 8px 5px; }\n#quoteButtons strong { color: var(--gold); font-size: 17px; }\n#quoteButtons [data-quote=\"bid\"] strong { color: var(--mint); }\n#quoteButtons small { font-size: 12px; font-weight: 400; }\n.price-grid { display: grid; grid-template-columns: minmax(0,1.32fr) repeat(2,minmax(0,1fr)); gap: 4px; align-items: center; }\n.column-labels { font-size: 12px; color: var(--muted); margin-top: 2px; }\n.column-labels span:not(:first-child) { text-align: center; }\n.price-row, .stock-row { padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 13px; }\n.price-row:first-child, .stock-row:first-child { border-top: 1px solid var(--line); }\n.price-row button {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 1px;\n  color: var(--gold);\n  padding: 5px 3px;\n  min-height: 45px;\n  font-size: 14px;\n  border: 1px solid var(--line);\n  background: var(--field);\n}\n.price-row button:last-child { color: var(--mint); }\n.price-row button:disabled { background: none; border-color: transparent; color: var(--muted); }\n.price-row .link, .stock-row .link {\n  display: block;\n  min-height: 30px;\n  width: 100%;\n  text-align: left;\n  font-size: 13px;\n  color: var(--ink);\n  background: transparent;\n  border: 0;\n  padding: 0;\n  margin: 0;\n}\n.price-row small, .stock-row small, .stock-sources small { font-size: 11px; display: block; font-weight: 400; }\n.price-row > div { padding-right: 2px; }\n.price-row strong, .stock-row b { font-weight: 600; }\n.price-row .muted { color: var(--muted); }\n.balance h2 { color: var(--gold); font-size: 26px; letter-spacing: 0; }\n.balance { min-height: 122px; }\n.stock-sources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }\n.stock-sources > div { padding: 8px 10px; background: var(--field); border-radius: 8px; font-size: 13px; }\n.stock-sources .status { color: var(--ink); justify-content: space-between; }\n.stock-sources .status::before { display: none; }\n.stock-row .line { align-items: start; }\n.stock-row .line > div:last-child { text-align: right; flex-shrink: 0; max-width: 46%; }\n.stock-row > small { margin-top: 4px; }\n.rank-card { gap: 8px; }\n.rank-card.winner { border-color: #ac8153; background: linear-gradient(112deg, #423139, var(--card) 78%); }\n.rank-card h2 { display: block; }\n.rank-label { font-size: 13px; }\n.rank-label small { color: var(--muted); }\n.rank-price { background: var(--field); border-left: 3px solid var(--line); }\n.rank-price.selected { border-left-color: var(--gold); }\n.rank-price .rank-amount {\n  width: 100%; display: grid; text-align: left; justify-content: stretch; gap: 2px;\n  background: transparent; border: 0; padding: 8px 10px; font-size: 14px;\n}\n.rank-amount .line { flex-wrap: wrap; }\n.rank-amount .line strong { font-size: 16px; }\n.rank-rates { display: flex; gap: 3px 14px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }\n.rank-price.selected .rank-rates > :last-child { color: var(--gold); }\n.rank-card .rank-score { font-size: 17px; color: var(--gold); }\n.rank-label { flex-wrap: wrap; }\n.rank-amount strong::after { content: \" ▾\"; color: var(--muted); font-size: 13px; }\n.rank-amount[aria-expanded=true] strong::after { content: \" ▴\"; }\n.rank-amount small, .rank-formula, .rank-market { font-size: 13px; font-weight: 400; }\n.rank-amount small:not(.gold), .rank-market p { color: var(--muted); }\n.rank-formula { padding: 8px 10px; border-top: 1px solid var(--line); line-height: 1.7; }\n.rank-market { display: grid; gap: 2px; }\n.rank-market strong { font-size: 14px; }\n.rank-market p[data-tone=warn] { color: var(--red); }\n.rank-card .actions { gap: 12px; justify-content: flex-end; flex-wrap: wrap; }\n.rank-card .actions button { flex: none; }\n.rank-card .actions .remove-option { color: var(--muted); }\n.rank-card .actions > :first-child { margin-right: auto; }\n#rankLinks { justify-content: space-between; flex-wrap: wrap; }\n#rankLinks > button { flex: none; margin: 0; padding: 0; }\n#gearFilters .fields { gap: 8px; }\n#gearFilters label, .gear-card, .gear-route, .bank-row, .gear-details, .gear-guide { min-width: 0; overflow-wrap: anywhere; }\n.gear-search { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }\n.gear-search .link, #gearVerify, #bankVerify { margin: 0; }\n#gearFilters :is(input, select, button), #bankVerify, .segmented [data-stock-mode], .segmented [data-rank-mode],\n.gear-details summary, .gear-guide summary, #stockRows .bank-row .link { min-height: 44px; }\n.gear-guide, .gear-details { border-top: 1px solid var(--line); }\n.gear-details summary, .gear-guide summary { padding: 11px 0 8px; touch-action: manipulation; }\n.gear-guide p + p { margin-top: 6px; }\n#gearCurrent { color: var(--ink); }\n#gearStatus, .gear-card small, #stockRows .bank-row small { font-size: 12px; line-height: 1.6; }\n#gearFilters .heading, .gear-card .heading, .gear-card .line, #bankSummary .heading, .bank-row .heading { gap: 4px 10px; flex-wrap: wrap; }\n.gear-card .heading small { font-variant-numeric: tabular-nums; }\n.gear-card .line > strong, .bank-row .heading > strong:last-child { margin-left: auto; }\n.gear-card .line > span { color: var(--ink); }\n.gear-card .line, .bank-row .heading, .gear-return { font-variant-numeric: tabular-nums; }\n.gear-return, .gear-route { padding: 9px 10px; background: var(--field); display: grid; gap: 4px; }\n.gear-return { border-top: 1px solid var(--line); font-size: 13px; }\n.gear-route small.warn { color: var(--red); }\n.gear-route.selected { border-left-color: var(--mint); }\n.gear-details:not([open]) { margin-bottom: -8px; }\n.bank-plan { margin-block: 5px 2px; line-height: 1.6; }\n#stockRows .bank-row .link { margin: 0; padding: 0; white-space: normal; flex: 0 1 auto; }\n@container pages (max-width: 390px) {\n  #gearFilters .fields { gap: 6px 8px; }\n  #gearFilters :is(input, select) { padding-inline: 6px; text-overflow: ellipsis; }\n  #gearFilters :is(label, .hint), .gear-card .hint { font-size: 12px; }\n  .gear-card .rank-score { font-size: 16px; }\n}\n@container pages (max-width: 285px) {\n  #gearFilters .fields, .gear-search { grid-template-columns: minmax(0, 1fr); }\n}\n@media (pointer: coarse) {\n  #gearFilters :is(input, select), #stockSearch { font-size: 16px; }\n}\n.leader { grid-template-columns: minmax(3em, auto) minmax(0, 1fr) auto; gap: 10px; font-size: 13px; }\n.leader b { color: var(--muted); }\n.leader strong { text-align: right; }\n.empty-note { padding: 20px 10px; text-align: center; color: var(--muted); font-size: 13px; background: var(--field); border-radius: 8px; }\n#recipeCard { container: atlas / inline-size; }\n#atlasLayout { align-items: start; }\n#atlasLayout[data-detail] #atlasIndex { display: none; }\n#atlasIndex { container: shelf / inline-size; }\n#atlasIndex .fields, #giftFilters, #adventureFilter { gap: 6px; }\n#atlasUsesFilter { grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }\n#atlasScope { width: auto; }\n#recipeLevel { width: auto; max-width: 48%; }\n#recipeHint { font-size: 12px; }\n#atlasHelp { text-align: center; }\nkbd { padding: 1px 5px; font-family: inherit; font-size: 12px; font-weight: 600; line-height: 1.2; color: var(--gold); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; }\n.atlas-grid, .flow-inputs { display: grid; gap: 6px; grid-template-columns: repeat(4, minmax(0, 1fr)); }\n.atlas-grid > :not(.item-tile) { grid-column: 1 / -1; }\n.item-tile {\n  position: relative;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  min-width: 0;\n  padding: 8px 3px 6px;\n  font-size: 13px;\n  font-weight: 600;\n  line-height: 1.27;\n  background: linear-gradient(155deg, #ffffff08, transparent 70%), var(--field);\n  border-color: var(--line);\n  box-shadow: inset 0 1px #ffffff09, inset 0 -2px #0002;\n}\n.item-tile[aria-current], .item-tile:hover:not(:disabled) { border-color: var(--gold); box-shadow: inset 0 0 0 1px #efc77533; }\n.item-tile[aria-current] { background: color-mix(in srgb, var(--gold) 11%, var(--field)); }\n.item-emblem {\n  --tint: var(--gold);\n  position: relative;\n  display: grid;\n  place-items: center;\n  flex: none;\n  width: 36px;\n  height: 36px;\n  border: 1px solid color-mix(in srgb, var(--tint) 28%, var(--line));\n  border-radius: 9px;\n  background: radial-gradient(ellipse at 50% 75%, color-mix(in srgb, var(--tint) 18%, transparent), transparent 90%), #120f183b;\n  box-shadow: inset 0 2px 5px #10081152;\n  font-size: 17px;\n  color: var(--tint);\n}\n.item-emblem[data-hue=\"mint\"] { --tint: var(--mint); }\n.item-emblem[data-hue=\"sky\"] { --tint: #9fd5f9; }\n.item-emblem[data-hue=\"rose\"] { --tint: #ffa694; }\n.item-emblem[data-hue=\"lilac\"] { --tint: #d6b2ff; }\n.item-emblem svg { width: 25px; height: 25px; stroke-width: 1.55; color: inherit; filter: drop-shadow(0 2px 1px #1509148f); }\n.item-emblem img { width: 30px; height: 30px; object-fit: contain; image-rendering: pixelated; }\n.item-emblem b {\n  position: absolute;\n  bottom: -4px;\n  right: -8px;\n  min-width: 18px;\n  padding: 0 3px;\n  background: #160f1aeb;\n  color: #fff2d8;\n  border: 1px solid var(--line);\n  font-size: 12px;\n  line-height: 1.3;\n  border-radius: 5px;\n}\n.tile-star { position: absolute; right: 3px; top: 1px; color: var(--gold); font-size: 12px; text-shadow: 0 1px 3px #1d0f1a; }\n.tile-title { margin-top: 2px; max-width: 100%; }\n.item-tile small { margin-top: auto; font-weight: 400; font-size: 11.5px; }\n.item-tile[data-supply=\"missing\"] small { color: var(--red); }\n.item-tile[data-supply=\"ready\"] small { color: var(--mint); }\n.atlas-pager { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px; text-align: center; align-items: center; }\n.atlas-pager button { min-width: 44px; }\n#atlasPager button { font-size: 22px; line-height: 1; }\n.atlas-pager select { text-align: center; font-variant-numeric: tabular-nums; }\n.atlas-trail { gap: 5px; }\n.atlas-trail .link { margin-inline: 0; padding-inline: 2px; }\n.atlas-trail .link:first-child { flex-shrink: 1; text-align: left; justify-content: start; }\n.atlas-star[aria-pressed=\"true\"], #wr-panel .atlas-star[aria-pressed=\"true\"] { color: var(--gold); border-color: var(--gold); }\n.atlas-hero, .atlas-formula, .atlas-relations {\n  padding: 11px;\n  border: 1px solid var(--line);\n  border-radius: 10px;\n  background-color: color-mix(in srgb, var(--field) 46%, transparent);\n}\n.atlas-hero { background: linear-gradient(115deg, #e9a95f14, transparent 72%), var(--field); border-color: color-mix(in srgb, var(--gold) 23%, var(--line)); }\n.atlas-hero h2 { font-size: 17px; color: var(--gold); }\n.atlas-hero .heading { flex-wrap: wrap; }\n.atlas-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; }\n.atlas-actions .link { margin: 0; padding-inline: 5px; }\n.atlas-actions .link + .link { border-left: 1px solid var(--line); padding-left: 10px; }\n.atlas-prices { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding-block: 4px; }\n.atlas-prices > div { display: grid; gap: 2px; text-align: center; }\n.atlas-prices > div + div { border-left: 1px solid var(--line); }\n.atlas-prices strong { font-size: 14px; }\n.atlas-prices > :first-child strong { color: var(--gold); }\n.atlas-prices > :nth-child(2) strong { color: var(--mint); }\n.atlas-formula .heading { font-size: 13px; flex-wrap: wrap; }\n.recipe-flow { display: grid; grid-template-columns: minmax(0, 1fr) 23px minmax(104px, 28%); align-items: stretch; gap: 5px; }\n.flow-inputs { grid-template-columns: repeat(auto-fit, minmax(min(110px, 100%), 1fr)); }\n.recipe-flow .item-tile { container: recipe-item / inline-size; min-height: 90px; }\n.recipe-flow small { display: flex; flex-wrap: wrap; justify-content: center; margin-top: 0; font-size: 12px; line-height: 1.5; }\n@container recipe-item (max-width: 175px) {\n  .recipe-flow small { flex-direction: column; align-items: center; }\n  .recipe-flow .separator { display: none; }\n}\n.flow-arrow { align-self: center; color: var(--gold); font-size: 22px; text-align: center; }\n.recipe-flow > .item-tile { background-color: color-mix(in srgb, var(--gold) 9%, var(--field)); border-color: color-mix(in srgb, var(--gold) 48%, var(--line)); }\n.atlas-formula .actions, .travel-card .actions { gap: 6px; flex-wrap: wrap; }\n.atlas-formula .actions > button, .travel-card .actions > button { flex: 1 0 auto; min-width: 0; padding-inline: 6px; }\n.atlas-tags { display: flex; flex-wrap: wrap; gap: 6px; }\n.journal-tag { padding: 4px 9px; font-size: 13px; color: var(--mint); background: var(--field); border-color: var(--line); }\n.atlas-related { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; font-size: 13px; text-align: left; padding: 8px; background: var(--field); border-color: var(--line); }\n.choice-row .atlas-related { flex-wrap: nowrap; justify-content: flex-start; border: 0; background: transparent; padding-inline: 0; }\n.atlas-related small, .travel-line small { display: block; font-weight: 400; font-size: 12px; }\n.route-alert {\n  padding: 10px 12px;\n  text-align: left;\n  justify-content: flex-start;\n  white-space: pre-line;\n  border: 1px solid color-mix(in srgb, var(--mint) 32%, var(--line));\n  background: linear-gradient(100deg, #72c5a21a, transparent), var(--field);\n  color: var(--mint);\n  font-size: 13px;\n  line-height: 1.65;\n}\n#adventureNav { border: 1px solid var(--line); }\n#adventureNav button { min-height: 40px; }\n#adventureTools { container: travel / inline-size; background: linear-gradient(135deg, #ffce8209, transparent 55%), var(--card); }\n#adventureFilter { grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); }\n@container travel (max-width: 350px) {\n  #adventureFilter { grid-template-columns: minmax(0, 1fr); }\n}\n#adventureBody { align-items: start; }\n.travel-card { min-width: 0; }\n.travel-card .heading { flex-wrap: wrap; }\n.travel-card .heading > small { font-size: 13px; }\n.travel-card > .link { margin: 0; padding: 2px 0; justify-self: start; text-align: left; }\n.travel-line { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 13px; padding-block: 3px; }\n.travel-line + .travel-line { border-top: 1px solid var(--line); padding-top: 8px; }\n.travel-line > * { min-width: 0; }\n.travel-line > :nth-child(2) { flex: none; max-width: 46%; text-align: right; }\n.travel-line small { margin-top: 2px; line-height: 1.6; }\n.travel-line .link, .ingredient .link { display: block; text-align: left; padding-inline: 0; margin-inline: 0; max-width: 100%; white-space: normal; }\n.travel-line > .link:nth-child(2) { text-align: right; max-width: 55%; }\n.travel-label { padding-inline: 4px; color: var(--gold); }\n@container atlas (min-width: 620px) {\n  #atlasLayout[data-detail] { grid-template-columns: minmax(264px, .91fr) minmax(0, 1.15fr); gap: 18px; }\n  #atlasLayout[data-detail] #atlasIndex { display: grid; }\n}\n@container shelf (max-width: 279px) {\n  .atlas-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }\n}\n@container shelf (min-width: 530px) {\n  .atlas-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }\n  .item-tile { padding-block: 12px; }\n}\n@container atlas (max-width: 345px) {\n  .atlas-prices { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 8px; }\n  .atlas-prices > div:nth-child(3) { border-left: none; }\n}\n@container atlas (max-width: 300px) {\n  .atlas-hero, .atlas-formula, .atlas-relations { padding: 8px; }\n  .atlas-hero h2 { font-size: 15px; }\n  .recipe-flow { grid-template-columns: minmax(0, 1fr) 17px 40%; gap: 3px; }\n  .flow-inputs { gap: 4px; }\n  .item-tile { font-size: 12px; }\n  .flow-arrow { font-size: 17px; }\n}\n#guide .stack { gap: 10px; }\ndialog { padding: var(--pad); color: var(--ink); width: min(90vw, 430px); overflow: auto; font-size: 13px; }\ndialog .heading { margin-bottom: 12px; }\ndialog a { justify-content: center; min-height: 38px; }\ndialog::backdrop { background: #0e0914b0; }\n#picker[open] { display: grid; grid-template-rows: auto auto minmax(0, 1fr); max-height: min(85dvh, 660px); width: min(94vw, 460px); }\n#pickerList { min-height: 0; margin-top: 12px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }\n#pickerMore { width: 100%; }\n#pickerList .choice:focus-visible { outline-offset: -2px; }\n#toast {\n  position: fixed;\n  z-index: 3;\n  bottom: 18px;\n  left: 50%;\n  transform: translateX(-50%);\n  width: max-content;\n  max-width: 90vw;\n  padding: 10px 16px;\n  border-radius: 10px;\n  box-shadow: 0 4px 20px #180f1fcc;\n  color: #2b2028;\n  background: #ffe5b6;\n  font-size: 13px;\n  font-weight: 600;\n  pointer-events: none;\n}\n@media (max-width: 340px) {\n  .bar, nav button { gap: 4px; }\n  h1 { font-size: 16px; }\n  .bar img { width: 26px; height: 26px; }\n  .metrics { gap: 5px; }\n  .metrics > div + div { padding-left: 6px; }\n  .metrics span { font-size: 11px; }\n  .scenery { padding-right: 27%; }\n  .scenery h2 { font-size: 19px; }\n  .price-row button { font-size: 13px; }\n  .material .heading { flex-wrap: wrap; }\n  .material .heading input { flex: 1; min-width: 74px; }\n  .material .heading select { width: 61px; }\n  .material strong { font-size: 12px; }\n  .stock-sources > div { padding: 7px; }\n}\n@media (max-width: 290px) {\n  nav button { flex-direction: column; gap: 2px; font-size: 12px; padding: 6px 0; }\n  .bar img { display: none; }\n  .metrics strong { font-size: 14px; }\n  .actions { flex-direction: column; align-items: stretch; }\n  .heading { flex-wrap: wrap; }\n}\n@media (prefers-reduced-motion: reduce) {\n  *, *::before { transition: none !important; }\n}\n:host {\n  position: fixed;\n  z-index: 2147483600;\n  inset: 0 0 auto auto;\n  width: 0;\n  height: 0;\n  isolation: isolate;\n  --wr-vh: 100vh;\n  --wr-y: 0px;\n  --edge: clamp(5px, 1.2vw, 14px);\n  --safe-top: max(var(--edge), env(safe-area-inset-top, 0px));\n  --safe-bottom: max(var(--edge), env(safe-area-inset-bottom, 0px));\n  --safe-left: max(var(--edge), env(safe-area-inset-left, 0px));\n  --safe-right: max(var(--edge), env(safe-area-inset-right, 0px));\n  --free-space: calc(var(--wr-vh) - var(--safe-top) - var(--safe-bottom));\n  --panel-width: min(402px, 100vw - var(--safe-left) - var(--safe-right));\n  --pad: clamp(12px, 4vw, 16px);\n  -webkit-text-size-adjust: 100%;\n  text-size-adjust: 100%;\n}\n@supports (height: 100dvh) { :host { --wr-vh: 100dvh; } }\n#wr-launcher, #wr-panel {\n  position: fixed;\n  right: var(--safe-right);\n  pointer-events: auto;\n  box-shadow: 0 12px 42px #0f081766, 0 3px 9px #120c1680;\n}\n:host([data-side=\"left\"]) :is(#wr-launcher, #wr-panel) { right: auto; left: var(--safe-left); }\n#wr-launcher {\n  top: clamp(var(--wr-y) + var(--safe-top) + 38px, var(--anchor, var(--wr-y) + var(--wr-vh) * .75), var(--wr-y) + var(--wr-vh) - var(--safe-bottom) - 38px);\n  transform: translateY(-50%);\n  touch-action: none;\n  -webkit-user-select: none;\n  user-select: none;\n  -webkit-touch-callout: none;\n  flex-direction: column;\n  padding: 9px 6px;\n  gap: 4px;\n  background: #302431;\n  border-color: #a57a50;\n  border-radius: 13px;\n  color: var(--gold);\n  font-size: 13px;\n  letter-spacing: 1px;\n  min-width: 46px;\n}\n#wr-launcher:hover { background: #50353d; border-color: var(--gold); }\n#wr-launcher img { width: 28px; height: 28px; image-rendering: pixelated; pointer-events: none; }\n#wr-panel {\n  top: calc(var(--wr-y) + var(--safe-top));\n  height: var(--free-space);\n  max-height: 870px;\n  width: var(--panel-width);\n  background: var(--bg);\n  overflow: hidden auto;\n  -webkit-user-select: text;\n  user-select: text;\n  overscroll-behavior: contain;\n  scrollbar-width: thin;\n  scrollbar-color: #6f5364 transparent;\n  scroll-padding-top: 115px;\n  border: 1px solid #79565a;\n  border-radius: 15px;\n}\n#wr-panel .bar { gap: 4px; }\n#wr-panel .icon-button { margin-right: -3px; }\n#wr-panel .bar img { margin-right: 4px; }\n#wr-panel main { padding-inline: 12px; }\n#wr-panel :is(input, select) { scroll-margin-top: 10px; }\n#wr-panel :is(button, .button, .switch) { touch-action: manipulation; }\n#wr-panel dialog {\n  max-height: var(--free-space);\n  top: var(--wr-y);\n  overscroll-behavior: contain;\n}\n#wr-panel #picker { max-height: min(var(--free-space), 660px); }\n#wr-panel #toast {\n  left: var(--toast-x, 50vw);\n  top: var(--toast-y, 75vh);\n  bottom: auto;\n  transform: translate(-50%, -100%);\n  max-width: calc(var(--panel-width) - 30px);\n}\n#wr-panel[data-wr-narrow] .bar { gap: 2px; padding-inline: 9px; }\n#wr-panel[data-wr-narrow] .bar img { display: none; }\n#wr-panel[data-wr-narrow] .bar h1 { font-size: 16px; letter-spacing: .03em; }\n#wr-panel[data-wr-narrow] .bar:has(#exitDemo:not([hidden])) #connection { display: none; }\n#wr-panel[data-wr-narrow] .material .heading { flex-wrap: wrap; }\n#wr-panel[data-wr-narrow] .material .heading input { flex: 1; min-width: 75px; }\n#wr-panel[data-wr-narrow] .material .heading strong { font-size: 12px; max-width: 40%; }\n#wr-panel[data-wr-narrow] .stock-sources > div { padding-inline: 7px; }\n#wr-panel[data-wr-narrow] nav button { font-size: 12px; }\n@media (pointer: coarse), (max-width: 700px), (max-height: 500px) {\n  #wr-panel :is(button, .button, .switch, summary) { min-height: 44px; }\n  #wr-panel .icon-button { width: 44px; margin-right: 0; }\n  #wr-panel .link { min-width: 44px; }\n  #wr-panel .bar { padding-block: 3px; }\n  #wr-panel :is(input:not([type=\"checkbox\"]), select) { font-size: 16px; min-height: 44px; padding-inline: 7px; }\n  #wr-panel .material select { width: 74px; padding-inline: 3px; }\n  #wr-panel .material .heading { gap: 4px; }\n  #wr-panel .switch input { flex-shrink: 0; }\n  #wr-panel nav button { min-height: 52px; }\n  #wr-panel .hint { font-size: 13px; }\n  #wr-panel .rank-card .actions { gap: 5px; }\n  #wr-panel .fields > label { min-width: 0; }\n}\n#wr-panel[data-wr-short] { scroll-padding-top: 92px; }\n#wr-panel[data-wr-short] .bar { padding-block: 0; }\n#wr-panel[data-wr-short] nav button { min-height: 44px; }\n#wr-panel[data-wr-short] nav svg { display: none; }\n#wr-panel[data-wr-tiny] { scroll-padding-top: 48px; }\n#wr-panel[data-wr-tiny] header { display: flex; align-items: center; }\n#wr-panel[data-wr-tiny] .bar { order: 1; padding: 0; }\n#wr-panel[data-wr-tiny] .bar > :not(#collapse) { display: none; }\n#wr-panel[data-wr-tiny] nav { flex: 1; padding: 0; gap: 0; }\n@media (max-width: 315px) {\n  #wr-panel .bar { flex-wrap: wrap; }\n  #wr-panel .status { white-space: normal; }\n}\n:host {\n  --bg: var(--ui-window, #291f28);\n  --card: var(--ui-block, #32252e);\n  --field: var(--ui-input, #1c141b);\n  --line: var(--ui-border, #59463f);\n  --ink: var(--ui-text, #f5e1c6);\n  --muted: var(--ui-text-soft, #c3ae98);\n  --gold: var(--ui-accent, #ddb96d);\n  --mint: var(--up, #b0e888);\n  --red: var(--bad-on-wood, #ff9876);\n  --wood: var(--ui-btn, #503c32);\n  --panel-width: min(522px, 100vw - var(--safe-left) - var(--safe-right));\n  font-family: Cubic11, \"Microsoft YaHei UI\", \"PingFang SC\", sans-serif;\n}\n:host([data-variant=\"native\"]) #wr-panel {\n  right: auto;\n  --panel-width: var(--board-width);\n  top: var(--board-top);\n  left: var(--board-left);\n  height: var(--board-height);\n  max-height: none;\n  border: 2px solid var(--line);\n  border-radius: 3px;\n  box-shadow: inset 0 0 0 1px #190f18, 0 5px 0 #170d14a8, 0 12px 50px #10091275;\n  scrollbar-color: var(--wood) var(--field);\n}\n:host([data-variant=\"native\"]) #wr-panel[data-wr-phone] {\n  border-radius: 0;\n  box-shadow: none;\n  padding-top: env(safe-area-inset-top, 0px);\n}\n#wr-panel[data-wr-phone] :is(.bar img, #wr-resize),\n#wr-panel:not([data-wr-phone]) #wr-back { display: none; }\n#wr-panel[data-wr-phone] #wr-back { margin: 0 6px 0 0; padding: 0; min-height: 44px; font-size: 15px; }\n#wr-panel:not([data-wr-phone]) .bar { cursor: move; user-select: none; touch-action: none; }\n#wr-panel .bar img { pointer-events: none; }\n#wr-panel #wr-reset { margin: 0; }\n#wr-resize {\n  position: fixed;\n  left: calc(var(--board-left) + var(--board-width) - 21px);\n  top: calc(var(--board-top) + var(--board-height) - 21px);\n  width: 19px;\n  height: 19px;\n  background: linear-gradient(135deg, transparent 55%, var(--gold) 56% 61%, transparent 62% 72%, var(--gold) 73% 78%, transparent 79%);\n  cursor: nwse-resize;\n  touch-action: none;\n}\n#wr-launcher { background: var(--card); border: 2px solid var(--wood); border-radius: 4px; }\n#wr-cover {\n  width: min(342px, 100vw - var(--safe-left) - var(--safe-right));\n  max-height: var(--free-space);\n  border: 2px solid var(--line);\n  overscroll-behavior: contain;\n  text-align: center;\n  font-size: 14px;\n}\n#wr-cover[open] { display: grid; gap: 10px; }\n#wr-cover .heading { margin: 0; }\n#wr-cover .hint { font-size: 13px; }\n#wr-cover .actions { gap: 6px; }\n#wr-cover button { min-height: 44px; padding-inline: 6px; touch-action: manipulation; }\n#wr-cover .primary { flex: 1.6; }\n#wr-cover .cover-frame {\n  position: relative;\n  width: min(100%, 242px, 44vh);\n  aspect-ratio: 1;\n  margin: auto;\n  overflow: hidden;\n  outline: 1px solid var(--line);\n  background: repeating-conic-gradient(#54404a 0 25%, #3d2d37 0 50%) 0 0 / calc(100% / 11) calc(100% / 11);\n}\n#wr-cover canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; }\n#wr-cover .cover-frame::after {\n  content: \"\";\n  position: absolute;\n  inset: calc(100% / 22) calc(200% / 22) calc(200% / 22) calc(100% / 22);\n  border-radius: 50%;\n  outline: 1px dashed var(--gold);\n  box-shadow: 0 0 0 140px #100a1599;\n}\n@media (max-height: 460px) and (min-width: 520px) {\n  #wr-cover:has(.cover-frame:not([hidden])) { width: min(548px, 94vw); grid-template-columns: min(38vw, 58vh, 220px) 1fr; align-items: center; }\n  #wr-cover .cover-frame { grid-column: 1; grid-row: 1 / span 4; width: 100%; }\n}\n#wr-panel main { max-width: 1040px; margin-inline: auto; container: pages / inline-size; }\n#wr-panel .bar { background: var(--card); padding-block: 4px; border-bottom: 1px solid var(--line); }\n#wr-panel h1 { color: var(--gold); font-size: 17px; }\n#wr-panel #collapse { color: var(--gold); }\n#wr-panel nav { background: var(--field); padding: 0; gap: 0; }\n#wr-panel nav button { min-height: 46px; flex-direction: row; gap: 6px; border-radius: 0; }\n#wr-panel nav button + button { border-left: 1px solid var(--line); }\n#wr-panel nav button[aria-selected=\"true\"] { background: var(--wood); color: var(--ink); }\n#wr-panel[data-wr-narrow] nav svg { display: none; }\n.card, .segmented, .stock-sources > div, .empty-note, dialog, #toast, button, .button,\ninput:not([type=\"checkbox\"]), select { border-radius: 2px; box-shadow: none; }\n.card, .switch + .switch, input:not([type=\"checkbox\"]), select { border-color: var(--line); }\n.stack, section { gap: 10px; }\n.stack.small-gap, .source { gap: 6px; }\n.source, .rank-card.winner, .results {\n  background: var(--card);\n  border-color: var(--wood);\n  box-shadow: inset 3px 0 var(--gold);\n}\nbutton:not(.rank-amount, .link, .icon-button, .shortcut, .primary, .choice, .leader, .offer, .item-tile, .atlas-related, .journal-tag, .route-alert, nav button, .segmented button, .price-row button) {\n  background: var(--wood);\n  color: var(--ink);\n  border-color: var(--line);\n  box-shadow: inset 0 1px #ffffff15, inset 0 -2px #170f1880;\n}\nbutton:not(.primary, :disabled):hover { background-color: var(--wood); filter: brightness(1.12); }\n.primary { color: #271822; background: var(--gold); border-color: var(--gold); }\n.segmented [aria-pressed=\"true\"] { background: var(--wood); color: var(--ink); }\n#wr-panel .pick-button[aria-pressed=\"true\"], #wr-panel #salePrices [aria-pressed=\"true\"] { color: var(--mint); border-color: currentColor; }\n.scenery { min-height: 96px; border-top: 2px solid var(--wood); }\n.scenery h2, .scenery .eyebrow { color: #ffe3b3; }\nprogress { border-radius: 1px; }\nprogress::-moz-progress-bar { background: var(--mint); }\n@container pages (min-width: 680px) {\n  section { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }\n  #watchPane > :is(#welcome, #overview), #planPane .source, #recipeCard, #batchEditor,\n  #salePane > :is(.source, .segmented, #bookCard), #worthPane > :last-child, #rankRows { grid-column: 1 / -1; }\n  #rankRows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }\n  #adventurePane > *, #routeAlert { grid-column: 1 / -1; }\n  #adventureBody { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n  #adventureBody > :not(article), #adventureBody > :only-child { grid-column: 1 / -1; }\n  #rankPane > .hint, #rankMore, #rankRows .empty-note, #recipeRows .empty-note,\n  #rankPane:has(#skillLeaders[hidden]) > .source { grid-column: 1 / -1; }\n  #rankPane:has(#skillLeaders[hidden]) .fields { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); }\n  .scenery { padding-block: 12px; }\n}",
 "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAABqklEQVR42mNkwAHUJJT+MwwicOvFPUZs4kwMQxwMeQ+w4Eo2odrmg8qhqxkY/mNLTqNJaKABIzHJxkGMA84+8OoH1R3RUosoYGqaCRd+q6+eHC2FBmcphAvQOtkwaNkixJcjKbp2mGDSGk1CQ6IUolpSQQZIyYYogJSc1CNOjCahwVkKIVdY1AM/R2NgtCLDBVxmZWIV35M2HcGeyY5Qn044OX1edAjO5jVhxGrOaBIa0kkIOdlkHroAZ0+3M8CqBldyMjfGnlROnkWUhOYMP0ZLoaGVhMyNf2CNSlzJBkVv2Uw428gH0aaajiM5oZRaSEmrWgApTO9yIdQYf0OI7x9NQkOgFEJONsjJAxdATjbIAKWkwlHxVeNIfiju2XJytBQa/D0yp7kVWBWdwxF9xABcSQLZTGQ1xNj1Yf3+0SQ0OJOQQKAj2Qa9uXAPzhYxUCLbnLQiSzh7Vt/x0SQ0PJrTuJIHsjglyQk52ZCanEaT0KAqhf4oytPN4qpF0WTr7bJtG01CgycJMeCYZqVncsKVtNriliKKy/sPGUanWQd9Ehpd7DGahEgHANtakCKSj5PQAAAAAElFTkSuQmCC",
-":host {\n  all: initial;\n  display: block;\n  box-sizing: border-box;\n  grid-column: 1 / -1;\n  flex: none;\n  align-self: stretch;\n  min-width: 0;\n  pointer-events: auto;\n  --wr-line: var(--ui-border, #59463f);\n  --wr-gold: var(--ui-accent, #ddb96d);\n  --wr-soft: var(--ui-text-soft, #c6af9d);\n  color: var(--ui-text, #f6dfc2);\n  font: 14px/1.35 Cubic11, \"Microsoft YaHei UI\", \"PingFang SC\", sans-serif;\n  font-variant-numeric: tabular-nums;\n  container: strip / inline-size;\n}\n[hidden] { display: none !important; }\ndiv {\n  display: flex;\n  align-items: stretch;\n  background: var(--ui-input, #1c141b);\n  border-bottom: 1px solid var(--wr-line);\n}\nbutton {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  gap: 6px;\n  padding: 4px 10px;\n  min-width: 0;\n  min-height: 36px;\n  font: inherit;\n  color: inherit;\n  border: none;\n  background: transparent;\n  white-space: nowrap;\n  cursor: pointer;\n  -webkit-tap-highlight-color: transparent;\n  touch-action: manipulation;\n}\nbutton + button { border-left: 1px solid var(--wr-line); }\nbutton:disabled { opacity: .68; cursor: default; }\nbutton:focus-visible { outline: 2px solid var(--wr-gold); outline-offset: -2px; }\nbutton:not(:disabled):is(:hover, :focus-visible) { background: var(--ui-btn, #503c32); color: #fff3da; }\nbutton:active { filter: brightness(.85); }\n.home, .more { flex: none; color: var(--wr-gold); background: var(--ui-block, #32252e); }\n.home img { width: 21px; height: 21px; image-rendering: pixelated; pointer-events: none; }\n.more::after { content: \"\"; width: 5px; height: 5px; border: solid currentColor; border-width: 1px 1px 0 0; transform: rotate(45deg); }\n.metric { flex: 1 1 0; }\nspan { font-size: 13px; color: var(--wr-soft); }\nstrong { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; }\n[data-tone=\"gold\"] strong { color: var(--wr-gold); }\n[data-tone=\"good\"] strong { color: var(--up, #b0e888); }\n[data-tone=\"warn\"] strong { color: var(--bad-on-wood, #ff9c79); }\n:host([data-location=\"hud\"]) div { border: 1px solid var(--wr-line); }\n:host([data-location=\"hud\"]) button { padding-inline: 6px; }\n:host([data-location=\"tabs\"]) {\n  flex: 1 1 0;\n  max-width: 76px;\n  min-width: 44px;\n  align-self: center;\n}\n:host([data-location=\"tabs\"]) div { background: transparent; border: none; }\n:host([data-location=\"tabs\"]) .home {\n  width: 100%;\n  min-height: 44px;\n  padding-inline: 0;\n  background: transparent;\n}\n:host([data-location=\"bank\"]) div { border-top: 1px solid var(--wr-line); border-bottom: none; }\n:host([data-location=\"bank\"]) .metric:first-child { flex-grow: 1.5; }\n@media (pointer: coarse) {\n  button { min-height: 44px; }\n}\n@container strip (max-width: 490px) {\n  button { min-height: 44px; padding-inline: 8px; gap: 4px; }\n  .metric { flex-direction: column; gap: 0; padding-inline: 3px; }\n  span { font-size: 12px; }\n  strong { font-size: 14px; max-width: 100%; }\n}\n@container strip (max-width: 359px) {\n  .home img { display: none; }\n  .home, .more { padding-inline: 7px; min-width: 44px; }\n  .more::after { display: none; }\n}\n@container strip (min-width: 64px) {\n  :host([data-location=\"tabs\"]) .home img { display: block; }\n}\n@container strip (max-width: 190px) {\n  :host([data-location=\"hud\"]) .home + .metric { display: none; }\n}\n@container strip (max-width: 126px) {\n  :host([data-location=\"hud\"]) .metric strong { display: none; }\n  :host([data-location=\"hud\"]) .metric span { color: inherit; font-size: 14px; }\n}\n@container strip (max-width: 91px) {\n  :host([data-location=\"hud\"]) .metric { display: none; }\n  :host([data-location=\"hud\"]) .home { flex: 1; }\n}");
+":host {\n  all: initial;\n  display: block;\n  box-sizing: border-box;\n  grid-column: 1 / -1;\n  flex: none;\n  align-self: stretch;\n  min-width: 0;\n  pointer-events: auto;\n  --wr-line: var(--ui-border, #59463f);\n  --wr-gold: var(--ui-accent, #ddb96d);\n  --wr-soft: var(--ui-text-soft, #c6af9d);\n  color: var(--ui-text, #f6dfc2);\n  font: 14px/1.35 Cubic11, \"Microsoft YaHei UI\", \"PingFang SC\", sans-serif;\n  font-variant-numeric: tabular-nums;\n  container: strip / inline-size;\n}\n[hidden] { display: none !important; }\ndiv {\n  display: flex;\n  align-items: stretch;\n  background: var(--ui-input, #1c141b);\n  border-bottom: 1px solid var(--wr-line);\n}\nbutton {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  gap: 6px;\n  padding: 4px 10px;\n  min-width: 0;\n  min-height: 36px;\n  font: inherit;\n  color: inherit;\n  border: none;\n  background: transparent;\n  white-space: nowrap;\n  cursor: pointer;\n  -webkit-tap-highlight-color: transparent;\n  touch-action: manipulation;\n}\nbutton + button { border-left: 1px solid var(--wr-line); }\nbutton:disabled { opacity: .68; cursor: default; }\nbutton:focus-visible { outline: 2px solid var(--wr-gold); outline-offset: -2px; }\nbutton:not(:disabled):is(:hover, :focus-visible) { background: var(--ui-btn, #503c32); color: #fff3da; }\nbutton:active { filter: brightness(.85); }\n.home, .more { flex: none; color: var(--wr-gold); background: var(--ui-block, #32252e); }\n.home img { width: 21px; height: 21px; image-rendering: pixelated; pointer-events: none; }\n.more::after { content: \"\"; width: 5px; height: 5px; border: solid currentColor; border-width: 1px 1px 0 0; transform: rotate(45deg); }\n.metric { flex: 1 1 0; }\nspan { font-size: 13px; color: var(--wr-soft); }\nstrong { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; }\n[data-tone=\"gold\"] strong { color: var(--wr-gold); }\n[data-tone=\"good\"] strong { color: var(--up, #b0e888); }\n[data-tone=\"warn\"] strong { color: var(--bad-on-wood, #ff9c79); }\n:host([data-location=\"hud\"]) div { border: 1px solid var(--wr-line); }\n:host([data-location=\"hud\"]) button { padding-inline: 6px; }\n:host([data-location=\"tabs\"]) {\n  flex: 1 1 0;\n  max-width: 76px;\n  min-width: 44px;\n  align-self: center;\n}\n:host([data-location=\"tabs\"]) div { background: transparent; border: none; }\n:host([data-location=\"tabs\"]) .home {\n  width: 100%;\n  min-height: 44px;\n  padding-inline: 0;\n  background: transparent;\n}\n:host([data-location=\"bank\"]) div { border-top: 1px solid var(--wr-line); border-bottom: none; }\n:host([data-location=\"bank\"]) .metric:first-child { flex-grow: 1.5; }\n@media (pointer: coarse) {\n  button { min-height: 44px; }\n}\n@container strip (max-width: 490px) {\n  button { min-height: 44px; padding-inline: 8px; gap: 4px; }\n  .metric { flex-direction: column; gap: 0; padding-inline: 3px; }\n  span { font-size: 12px; }\n  strong { font-size: 14px; max-width: 100%; }\n}\n@container strip (max-width: 359px) {\n  .home img { display: none; }\n  .home, .more { padding-inline: 7px; min-width: 44px; }\n  .more::after { display: none; }\n}\n@container strip (min-width: 64px) {\n  :host([data-location=\"tabs\"]) .home img { display: block; }\n}\n@container strip (max-width: 190px) {\n  :host([data-location=\"hud\"]) .home + .metric { display: none; }\n}\n@container strip (max-width: 126px) {\n  :host([data-location=\"hud\"]) .metric strong { display: none; }\n  :host([data-location=\"hud\"]) .metric span { color: inherit; font-size: 14px; }\n}\n@container strip (max-width: 91px) {\n  :host([data-location=\"hud\"]) .metric { display: none; }\n  :host([data-location=\"hud\"]) .home { flex: 1; }\n}\n:host([data-location=\"cover\"]) { width: 94px; align-self: center; }\n:host([data-location=\"cover\"]) div { border: 0; background: none; }\n:host([data-location=\"cover\"]) button {\n  width: 100%;\n  min-height: 44px;\n  padding: 4px;\n  gap: 0;\n  color: var(--wr-gold);\n  background: var(--ui-block, #352230);\n  border: 1px solid var(--wr-gold);\n  border-radius: 3px;\n  box-shadow: inset 0 -2px #140c1570;\n}\n:host([data-location=\"cover\"]) span { color: inherit; font: inherit; }\n@media (max-width: 680px), (max-height: 500px) {\n  :host([data-location=\"cover\"]) { width: 52px; }\n  :host([data-location=\"cover\"]) span { display: none; }\n}");
 
 function parseValue(value, type = "decimal") {
   const raw = String(value ?? "").normalize("NFKC").trim();
@@ -2593,7 +3324,7 @@ function evaluateOption(option, book, side, target, recipes) {
   }
   const { time, missing, inputs, experience } = plan;
   const xpRate = !missing.size && experience > 0 && time > 0 ? experience * 60 / time : null;
-  const units = Math.floor(output * plan.runs);
+  const units = Math.floor(output * plan.runs) + (option.expectedExtra ?? 0) * plan.runs;
   if (!units || !Number.isSafeInteger(Math.ceil(time))) return invalid("有效产量或耗时不足");
   const notes = new Set();
   const uncertain = [];
@@ -2658,6 +3389,454 @@ function rankExperience(result, income) {
   const funding = value == null || !income ? null : Math.max(0, -value) / income;
   const adjusted = xpRate != null && funding != null ? experience / (minutes + funding) : null;
   return { ...result, experienceMode: true, income, funding, adjusted, score: income == null ? xpRate ?? null : adjusted };
+}
+
+
+const feeRates = [0.772, 1.588, 2.74, 5.47, 9.101, 17.323, 32.9137];
+const gearStyles = {
+  "copper-helm": "melee", "copper-mail": "melee", "copper-boots": "melee",
+  "leather-cap": "ranged", "leather-armor": "ranged", "leather-boots": "ranged",
+  "mage-hat": "magic", "mage-robe": "magic", "cloth-shoes": "magic"
+};
+const gearSlots = { main: "主手", off: "副手", head: "头部", body: "身体", feet: "足部", ring: "戒指", neck: "项链", mount: "坐骑" };
+const gearLevels = [1, 15, 30, 45, 60, 75, 90, 100];
+const gearJewels = {
+  "copper-ring": ["ringAttack", [0.007, 0.01, 0.013, 0.017, 0.02, 0.023, 0.027]],
+  "copper-necklace": ["pierce", [0.02, 0.03, 0.035, 0.045, 0.055, 0.065, 0.07]],
+  "garnet-ring": ["move", [0.013, 0.019, 0.025, 0.031, 0.038, 0.044, 0.05]],
+  "garnet-necklace": ["move", [0.008, 0.011, 0.015, 0.019, 0.023, 0.026, 0.03]]
+};
+const gearHours = [0.2, 0.3, 0.4, 0.5, 0.6, 2.5, 4.5, 7, 10, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52];
+const gearStats = ["dps", "hit", "phys", "magicDef", "dodge", "pierce", "move", "ride"];
+const gearTraitSlots = ["off", "head", "body", "feet", "ring"];
+const gearDelta = (before, after, name) => Math.round((after[name] - before[name]) * 1e8) / 1e8;
+
+function toolSeconds(option, bonus) {
+  const speed = option.additive ? option.speedBase + bonus : option.speedBase * (1 + bonus);
+  return Math.round((option.baseSeconds / speed - (option.adjustment ?? 0)) * 10) / 10;
+}
+
+function equipmentBoost(state, rules) {
+  let boost = 0;
+  for (const slot of state.boostSlots ?? []) {
+    for (const effect of slot?.effects ?? []) if (effect.kind === "attack") boost = Math.max(boost, effect.amount ?? 0);
+  }
+  for (const buff of state.fight?.buffs ?? []) if (buff.buff === "attack") boost += buff.amount ?? 0;
+  if (rules.mealTiers !== false && state.mealUntilMs >= state.nowMs) boost += state.mealAttack ?? 0;
+  return boost;
+}
+
+function compatibleOff(main, off, rules) {
+  if (!off) return true;
+  if (off.def.offhand) return main?.def.weapon?.skill === off.def.offhand.skill;
+  if (off.def.weapon) return rules.dualWield !== false && main?.dual && off.dual;
+  return main?.def.hands !== 2;
+}
+
+function outfitStats(worn, levels, boost, rules) {
+  const weapon = worn.main?.def.weapon ?? { skill: "melee", attack: 2, intervalMs: 2400 };
+  const style = weapon.skill;
+  const level = levels[style];
+  const stats = { style, mixed: 0, phys: 0, magicDef: 0, hit: level, dodge: 0, pierce: 0, move: 0, ride: 0, ringAttack: 0 };
+  const mainScale = worn.main?.scale ?? 1;
+  let base = weapon.attack * mainScale;
+  let damage = 1;
+  let accuracy = 1;
+  stats.hit += (weapon.hit ?? 0) * mainScale;
+  for (const [slot, piece] of Object.entries(worn)) {
+    if (!piece || !Object.hasOwn(gearSlots, slot)) continue;
+    const { def, scale, type, tier } = piece;
+    for (const stat of ["phys", "magicDef", "dodge", "hit"]) {
+      const value = def[stat] ?? 0;
+      stats[stat] += value < 0 ? value : value * scale;
+    }
+    if (rules.armorStylePenalty !== false && gearStyles[type] && gearStyles[type] !== style) stats.mixed++;
+    if (gearTraitSlots.includes(slot)) {
+      base += (def.flats?.[style + "-attack"] ?? 0) * scale;
+      damage += (def.traits?.[style + "-damage"] ?? 0) + (def.traits?.["all-damage"] ?? 0);
+      accuracy += def.traits?.[style + "-hit"] ?? 0;
+    }
+    if (rules.jewelryRoles !== false && gearJewels[type]) {
+      const [stat, rates] = gearJewels[type];
+      stats[stat] += (rates[tier - 1] ?? 0) * scale * 100;
+    }
+    if (slot === "mount") stats.ride = piece.ride;
+  }
+  const off = worn.off;
+  const extra = !off || !compatibleOff(worn.main, off, rules) ? 0
+    : off.def.weapon ? [0.09, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15][off.tier - 1] ?? 0 : off.def.offhand?.bonus ?? 0;
+  stats.hit *= accuracy;
+  stats.penalty = stats.mixed * 8;
+  stats.interval = weapon.intervalMs / 1000;
+  const attack = rules.attackMultiplicative === false ? base + 1.5 * level : base * (1 + Math.min(level, 100) / 50);
+  stats.attack = attack * (1 + boost + stats.ringAttack / 100) * (1 - stats.penalty / 100) * (1 + extra * (off?.scale ?? 1)) * damage;
+  stats.dps = stats.attack / stats.interval;
+  return stats;
+}
+
+function createEquipmentReader(content, labels) {
+  let previous, previousKey, catalog;
+  return function readGear(state, rules, library) {
+    if (!library || !state.skills || (!state.equipment && !state.toolBelt)) return null;
+    const levels = Object.fromEntries(Object.entries(state.skills).map(([skill, value]) => [skill, value?.level]));
+    levels.combat = Math.max(...["melee", "ranged", "magic"].map(skill => levels[skill] ?? 0));
+    const boost = equipmentBoost(state, rules);
+    const flags = {
+      gearRarityPct: rules.gearRarityPct ?? [0, 5, 10, 20, 30], gearEnhanceStep: rules.gearEnhanceStep ?? 0.02,
+      dualWield: rules.dualWield, jewelryRoles: rules.jewelryRoles, armorStylePenalty: rules.armorStylePenalty,
+      attackMultiplicative: rules.attackMultiplicative, enhanceCost: rules.enhanceCost, econStep: rules.econStep, enhanceOdds: rules.enhanceOdds
+    };
+    const key = JSON.stringify([levels, boost, flags, state.equipment, state.equipMeta, state.toolBelt, state.toolMeta, state.locks]);
+    if (key === previousKey && catalog === library.byId) return previous;
+    const entries = new Map();
+    const slots = new Map();
+    const current = {};
+    function pieceOf(entry, item) {
+      const rarity = Number(item.rarity?.split("-")[1] ?? 0);
+      const enhance = item.enhance ?? 0;
+      const scale = (1 + (flags.gearRarityPct[rarity] ?? 0) / 100) * (1 + enhance * flags.gearEnhanceStep);
+      return { ...entry, item: { ...entry.item, rarity: "rarity-" + rarity, enhance }, scale };
+    }
+    for (const [id, item] of library.byId) {
+      const def = content.items[id];
+      if (!def || def.hidden || !Object.hasOwn(gearSlots, def.slot)) continue;
+      const tool = def.tool?.skill;
+      if (tool ? !state.toolBelt : !state.equipment) continue;
+      const slot = tool ? "tool:" + tool : def.slot;
+      const type = (def.base ?? def.shopOf ?? id).replace(/@shop$/, "");
+      const skill = tool ?? def.weapon?.skill ?? def.offhand?.skill ?? def.style ?? "combat";
+      const tier = def.tier ?? 1;
+      const recipeId = def.shopOf ?? id;
+      const recipe = content.recipes?.[recipeId];
+      const required = def.rideId ? 1 : (tool && recipe?.level) || gearLevels[tier - 1] || 1;
+      const level = levels[skill];
+      const label = skill === "combat" ? "战斗" : labels.get("skill." + skill) ?? skill;
+      const basis = recipe?.output === recipeId ? recipe.enhanceBasis : null;
+      const modern = (rules.enhanceCost ?? "bulk-scroll") === "bulk-scroll" && (rules.econStep ?? 4) >= 4 && rules.enhanceOdds !== "legacy";
+      const entry = {
+        item, def, type, slot, skill, label, level, required, tier, dual: ["sword", "mace"].includes(type),
+        ride: content.rides?.[def.rideId]?.speedPct ?? 0,
+        basis: modern && basis?.hours > 0 && basis.bulk ? basis : null,
+        scrollPrice: basis?.scroll && content.items[basis.scroll]?.price
+      };
+      entries.set(item.name, entry);
+      slots.set(slot, tool ? label + "工具" : gearSlots[slot]);
+      if ((tool ? state.toolBelt[tool] : state.equipment[slot]) === id) {
+        const meta = (tool ? state.toolMeta?.[tool] : state.equipMeta?.[slot]) ?? {};
+        const piece = pieceOf(entry, { rarity: "rarity-" + (meta.rarity ?? 0), enhance: meta.enhance ?? 0 });
+        piece.locked = state.locks?.[id + "#" + (meta.rarity ?? 0) + (meta.enhance ? "+" + meta.enhance : "")] === true;
+        current[slot] = piece;
+      }
+    }
+    if (state.equipment?.off && !current.off) {
+      const item = library.byId.get(state.equipment.off);
+      const entry = entries.get(item?.name);
+      if (entry?.dual) {
+        const meta = state.equipMeta?.off ?? {};
+        current.off = pieceOf(entry, { rarity: "rarity-" + (meta.rarity ?? 0), enhance: meta.enhance ?? 0 });
+      }
+    }
+    const beforeFight = outfitStats(current, levels, boost, flags);
+    const cache = new Map();
+    function compare(item, targetSlot) {
+      const entry = entries.get(item?.name);
+      if (!entry) return null;
+      const slot = targetSlot ?? entry.slot;
+      if (slot !== entry.slot && !(slot === "off" && entry.dual && flags.dualWield !== false)) return null;
+      const key = slot + itemKey(item);
+      if (cache.has(key)) return cache.get(key);
+      const piece = pieceOf(entry, item);
+      const prior = current[slot];
+      const locked = !entry.level ? "等级未知" : entry.level < entry.required ? entry.label + "需 " + entry.required + " 级" : "";
+      const removed = slot === "main" && !compatibleOff(piece, current.off, flags);
+      const conflict = slot === "off" && !compatibleOff(current.main, piece, flags);
+      const toolStats = part => ({
+        speed: (part?.def.tool?.bonus ?? 0) * (part?.scale ?? 1) * 100,
+        yield: (part?.def.tool?.yieldBonus ?? 0) * (part?.scale ?? 1) * 100
+      });
+      const before = entry.def.tool ? toolStats(prior) : beforeFight;
+      const after = entry.def.tool ? toolStats(piece) : outfitStats({ ...current, [slot]: piece, ...(removed && { off: null }) }, levels, boost, flags);
+      const stats = entry.def.tool ? ["speed", "yield"] : gearStats;
+      const changes = Object.fromEntries(stats.map(name => [name, gearDelta(before, after, name)]));
+      const gains = Object.values(changes).some(value => value > 0);
+      const losses = Object.values(changes).some(value => value < 0);
+      const different = slot === "main" && !!prior && before.style !== after.style;
+      const badge = locked ? (entry.level ? "locked" : "") : conflict || different || removed || (gains && losses) ? "trade" : gains ? "up" : "";
+      const result = {
+        slot, prior, piece, before, after, changes, badge, different, removed, locked,
+        reason: locked || (conflict ? "与主手不兼容" : ""),
+        percent: before.dps > 0 && Number.isFinite(after.dps) ? (after.dps / before.dps - 1) * 100 : null
+      };
+      cache.set(key, result);
+      return result;
+    }
+    previousKey = key;
+    catalog = library.byId;
+    previous = { entries, slots, current, compare, dual: flags.dualWield !== false };
+    return previous;
+  };
+}
+
+function enhanceEstimate(piece, from, to, byId) {
+  const { basis, tier, scrollPrice } = piece;
+  if (!basis || !(from >= 0 && from < to && to <= gearHours.length) || !(tier > 0)) return null;
+  const rates = new Map();
+  let fees = 0, attempts = 0, priorFees = 0, priorAttempts = 0;
+  function consume(id, need) {
+    rates.set(id, (rates.get(id) ?? 0) + need);
+  }
+  const prior = new Map();
+  for (let level = 1; level <= to; level++) {
+    const hours = gearHours[level - 1];
+    const chance = 0.95 * Math.exp(-0.05 * (level - 1));
+    const amount = count => Math.max(1, Math.ceil(count * hours / 2 / basis.hours - 1e-9));
+    let fee = Math.ceil(hours * (feeRates[Math.min(tier, 7) - 1] * 3600) / 2);
+    for (const [id, count] of Object.entries(basis.bulk)) consume(id, amount(count));
+    if (basis.boss) consume(basis.boss, 1);
+    if (basis.scroll && basis.scrollBasis > 0) {
+      if (!Number.isFinite(scrollPrice)) return null;
+      fee += amount(basis.scrollBasis) * scrollPrice;
+    }
+    fees = (fees + fee) / chance;
+    attempts = (attempts + 1) / chance;
+    for (const [id, quantity] of rates) rates.set(id, quantity / chance);
+    if (level === from) {
+      priorFees = fees;
+      priorAttempts = attempts;
+      for (const [id, quantity] of rates) prior.set(id, quantity);
+    }
+  }
+  const materials = [];
+  for (const [id, quantity] of rates) {
+    const item = byId.get(id);
+    if (!item) return null;
+    materials.push({ ...item, need: quantity - (prior.get(id) ?? 0) });
+  }
+  return { fees: fees - priorFees, attempts: attempts - priorAttempts, materials };
+}
+
+function priceRoute(name, items, fees, upgrade, book) {
+  const lines = new Map();
+  for (const item of [...items, ...(upgrade?.materials ?? [])]) {
+    const key = itemKey(item);
+    if (lines.has(key)) lines.get(key).need += item.need;
+    else lines.set(key, { item, need: item.need });
+  }
+  let total = fees + (upgrade?.fees ?? 0);
+  const missing = [], short = [], pending = [];
+  for (const line of lines.values()) {
+    const { item, need } = line;
+    const ask = item.tradable !== false && book.lookup(item)?.ask;
+    line.price = ask?.price ?? null;
+    if (!line.price) missing.push(item.name);
+    else {
+      total += line.price * need;
+      if ((ask.quantity ?? ask.volume ?? Infinity) < need - 1e-8) short.push(item.name);
+      else if (ask.quantity == null && need > 1) pending.push(item.name);
+    }
+  }
+  const cost = missing.length || !Number.isSafeInteger(Math.ceil(total)) ? null : total;
+  return { name, lines: [...lines.values()], fees: fees + (upgrade?.fees ?? 0), attempts: upgrade?.attempts, missing, short, pending, cost };
+}
+
+function gearRoutes(change, starts, library, recipes, book) {
+  const { piece } = change;
+  const target = piece.item;
+  const routes = [];
+  const unavailable = new Set();
+  const options = recipes.get(target.name) ?? [];
+  for (const { item, source } of starts) {
+    if (item.enhance > target.enhance || item.rarity !== target.rarity || item.name !== target.name) continue;
+    const upgrading = item.enhance < target.enhance;
+    const upgrade = upgrading && enhanceEstimate(piece, item.enhance, target.enhance, library.byId);
+    if (upgrading && !upgrade) {
+      unavailable.add("无适用强化规则");
+      continue;
+    }
+    const suffix = upgrading ? " +" + item.enhance + " 再强化" : "";
+    if (source) routes.push(priceRoute(source + suffix, [], 0, upgrade, book));
+    if (item.tradable !== false) routes.push(priceRoute((upgrading ? "买底装" : "买成品") + suffix, [{ ...item, need: 1 }], 0, upgrade, book));
+    if (item.enhance !== 0) continue;
+    if (item.rarity !== "rarity-0" && options.length) unavailable.add("不按普通配方估高品级");
+    else for (const option of options) {
+      if (option.locked) unavailable.add(option.skill + " · " + option.locked);
+      else if (option.output === 1) routes.push(priceRoute(upgrading ? "自制再强化" : "自制", option.materials, option.fee ?? 0, upgrade, book));
+    }
+  }
+  routes.sort((first, second) => (first.cost ?? Infinity) - (second.cost ?? Infinity));
+  const best = routes.find(route => route.cost != null && !route.short.length);
+  return { best, routes, unavailable: [...unavailable] };
+}
+
+function gearCandidates({ gear, slot, library, stock, owned, book, prices, enhance }) {
+  const recipes = new Map();
+  for (const option of library.options) {
+    if (option.kind !== "制作" || !gear.entries.has(option.name)) continue;
+    if (!recipes.has(option.name)) recipes.set(option.name, []);
+    recipes.get(option.name).push(option);
+  }
+  const groups = new Map();
+  const prior = gear.current[slot];
+  function add(item, source = "") {
+    const entry = gear.entries.get(item?.name);
+    if (!entry || (slot !== entry.slot && !(slot === "off" && entry.dual && gear.dual))) return;
+    const rarity = item.rarity || "rarity-0";
+    const base = { ...entry.item, rarity, enhance: 0 };
+    const key = itemKey(base);
+    if (!groups.has(key)) groups.set(key, new Map([[0, { item: base, source: "" }]]));
+    const variants = groups.get(key);
+    const level = item.enhance ?? 0;
+    if (source || !variants.has(level)) variants.set(level, { item: { ...base, enhance: level }, source });
+  }
+  for (const entry of gear.entries.values()) if (entry.item.tradable !== false || recipes.has(entry.item.name)) add(entry.item);
+  for (const quote of book.all()) if (!expired(quote) && quote.ask) add(quote);
+  for (const source of ["bag", "bank"]) {
+    for (const item of stock.sources[source]?.items ?? []) if (!item.locked && owned(item) > 0) add(item, "用库存");
+  }
+  if (prior) {
+    add(prior.item, prior.locked ? "" : "用已穿");
+    if (prior.basis && prior.item.enhance < 20) add({ ...prior.item, enhance: prior.item.enhance + 1 });
+  }
+  const result = [];
+  for (const variants of groups.values()) {
+    const levels = enhance == null ? [...variants.keys()] : [enhance];
+    for (const level of levels) {
+      const candidate = { ...variants.get(0).item, enhance: level };
+      if (prior && itemKey(candidate) === itemKey(prior.item)) continue;
+      const change = gear.compare(candidate, slot);
+      if (!change) continue;
+      const starts = [...variants.values()];
+      if (!variants.has(level)) starts.push({ item: candidate });
+      const routes = gearRoutes(change, starts, library, recipes, prices);
+      result.push({ ...change, ...routes, item: candidate });
+    }
+  }
+  return result;
+}
+
+function toolReturn(change, option, book, side, cost) {
+  if (!option || option.locked || option.skillId !== change.piece.skill || !change.piece.def.tool || change.reason) return null;
+  const seconds = toolSeconds(option, change.after.speed / 100);
+  if (!(seconds > 0 && option.seconds > 0)) return null;
+  const extra = stats => option.yieldEligible ? Math.min(1, Math.max(0, (stats.yield ?? 0) / 100)) : 0;
+  const before = evaluateOption({ ...option, expectedExtra: extra(change.before) }, book, side);
+  const after = evaluateOption({ ...option, seconds, expectedExtra: extra(change.after) }, book, side);
+  const notes = new Set([...before.missing, ...after.missing]);
+  const capped = side === "bid" && [before, after].some(row => row.sales?.some(sale => sale.atBid != null && sale.atBid < sale.quantity));
+  if (capped) notes.add("右一不足一小时产量");
+  if (change.after.yield || change.before.yield) notes.add(option.yieldEligible ? "含额外产量期望" : "该项目不享受额外产量");
+  const priced = row => row.profit != null && row.missing.every(note => note.endsWith("左一量待核"));
+  const income = priced(before) && priced(after) ? after.profit - before.profit : null;
+  const hours = cost == null || income == null || income <= 0 || capped ? null : cost / income;
+  return { seconds, before, after, income, hours, notes: [...notes] };
+}
+
+function rankGear(candidates, { metric, order, budget, all, search }) {
+  const results = [];
+  for (const row of candidates) {
+    if (search && !itemTitle(row.item).toLowerCase().includes(search.toLowerCase())) continue;
+    const gain = row.changes[metric];
+    const eligible = gain > 0 && !row.reason && !row.different;
+    const cost = row.best?.cost;
+    if (!all && !eligible) continue;
+    if (budget != null && (cost == null || cost > budget)) continue;
+    const value = !eligible || cost == null ? null : cost === 0 ? Infinity : gain * 1000 / cost;
+    const score = value == null ? null : order === "power" ? gain : order === "price" ? -cost :
+      order === "return" ? (row.payback?.hours != null ? -row.payback.hours : null) : value;
+    results.push({ ...row, gain, value, score });
+  }
+  return results.sort((first, second) => Number(first.score == null) - Number(second.score == null) ||
+    second.score - first.score || Number(!!first.reason) - Number(!!second.reason) ||
+    second.gain - first.gain || (first.best?.cost ?? Infinity) - (second.best?.cost ?? Infinity) ||
+    first.item.name.localeCompare(second.item.name, "zh-CN"));
+}
+
+
+function saleAdvice(quote, quantity, tradable = true) {
+  if (!Number.isSafeInteger(quantity) || quantity <= 0) return null;
+  const merchant = quote?.merchantBlocked ? null : quote?.merchantRaw ?? quote?.merchant;
+  const vendor = merchantIncome(merchant, quantity);
+  const bid = tradable ? quote?.bid : null;
+  const ask = tradable ? quote?.ask : null;
+  const pending = !!bid && bid.quantity == null;
+  const count = pending || !bid ? 0 : Math.min(quantity, bid.quantity);
+  const market = count ? estimateSale({ price: bid.price, quantity: count }).net ?? null : null;
+  const rest = quantity - count;
+  const leftover = !rest ? 0 : merchantIncome(merchant, rest);
+  const split = market == null ? null : market + (leftover ?? 0);
+  const useBid = split != null && (vendor == null || split > vendor);
+  const net = useBid ? split : vendor;
+  const unsold = useBid ? (leftover == null ? rest : 0) : vendor == null ? quantity : 0;
+  const listing = ask ? estimateSale({ price: ask.price, quantity }).net ?? null : null;
+  return {
+    vendor, count, market, leftover, listing, net, useBid, unsold, pending,
+    advantage: net != null && vendor != null ? net - vendor : null,
+    unknown: tradable && (!quote?.source || quote.source === "merchant"),
+    estimated: !!quote?.merchantEstimated && (useBid ? rest > 0 && leftover != null : vendor != null),
+    blocked: !!quote?.merchantBlocked
+  };
+}
+
+function bankSuggestions(stock, adviser, library, book) {
+  const holdings = new Map();
+  for (const item of stock.sources.bank?.items ?? []) {
+    const identity = { name: item.name, rarity: item.rarity || "rarity-0", enhance: item.enhance ?? 0 };
+    const key = itemKey(identity);
+    if (!holdings.has(key)) holdings.set(key, { ...identity, total: 0, locked: 0 });
+    const group = holdings.get(key);
+    group.total += item.quantity;
+    if (item.locked) group.locked += item.quantity;
+  }
+  const rows = [...holdings.values()].map(item => {
+    const reserved = adviser.held(item, "bank");
+    const free = Math.max(0, item.total - item.locked - reserved);
+    const tradable = library?.byName.get(item.name)?.tradable !== false;
+    const quote = book.lookup(item);
+    const advice = saleAdvice(quote, free, tradable);
+    return { ...item, free, reserved, tradable, quote, advice };
+  });
+  return rows.sort((first, second) => Number(!!second.free) - Number(!!first.free) ||
+    (second.advice?.advantage ?? 0) - (first.advice?.advantage ?? 0) ||
+    (second.advice?.net ?? 0) - (first.advice?.net ?? 0) || first.name.localeCompare(second.name, "zh-CN"));
+}
+
+function clanBudget(rows, library, book, balance) {
+  let cost = 0, silver = 0, missing = 0, short = 0, pending = 0;
+  const materials = [];
+  for (const source of rows) {
+    const { id, paid, need, have } = source;
+    if (!id || ![paid, need, have].every(value => Number.isSafeInteger(value) && value >= 0)) {
+      missing++;
+      continue;
+    }
+    const owed = Math.max(0, need - paid);
+    const gap = Math.max(0, owed - have);
+    const row = { id, owed, gap, have };
+    materials.push(row);
+    if (id === "silver") {
+      silver += owed;
+      balance = have;
+      continue;
+    }
+    if (!gap) continue;
+    const item = library?.byId.get(id);
+    const ask = item && item.tradable !== false && book.lookup(item)?.ask;
+    row.item = item;
+    if (!ask?.price || !Number.isSafeInteger(ask.price * gap)) {
+      missing++;
+      continue;
+    }
+    row.price = ask.price;
+    row.amount = gap * ask.price;
+    row.short = (ask.quantity ?? ask.volume ?? Infinity) < gap;
+    row.pending = !row.short && ask.quantity == null && gap > 1;
+    if (row.short) short++;
+    if (row.pending) pending++;
+    cost += row.amount;
+  }
+  const total = cost + silver;
+  const deficit = missing || balance == null ? null : Math.max(0, total - balance);
+  return { materials, cost, silver, total, deficit, missing, short, pending };
 }
 
 
@@ -2873,6 +4052,7 @@ function collectSupplies(stock) {
     }
   }
   const reserved = new Map();
+  const bankReserved = new Map();
   const demands = new Map();
   function unreserved(name) {
     if (!complete("bag") || !complete("bank")) return null;
@@ -2894,6 +4074,7 @@ function collectSupplies(stock) {
         entry.left -= used;
         const key = itemKey(entry);
         reserved.set(key, (reserved.get(key) ?? 0) + used);
+        if (source === "bank") bankReserved.set(key, (bankReserved.get(key) ?? 0) + used);
       }
       row[source] = complete(source) || !remaining ? before - remaining : null;
     }
@@ -2901,7 +4082,8 @@ function collectSupplies(stock) {
     row.short = complete("bag") && complete("bank") ? remaining : null;
     if (row.bag === row.need && !row.reason) row.status = "待交";
   }
-  const held = item => !item?.name ? 0 : reserved.get(itemKey({ ...item, rarity: item.rarity || "rarity-0" })) ?? 0;
+  const held = (item, source) => !item?.name ? 0 :
+    (source === "bank" ? bankReserved : reserved).get(itemKey({ ...item, rarity: item.rarity || "rarity-0" })) ?? 0;
   return { allocate, unreserved, held, demands };
 }
 
@@ -4359,6 +5541,43 @@ async function checkPrices(items, details, active) {
   await Promise.all([worker(), worker(), worker()]);
 }
 
+function createDepthProbe(details, visible, redraw) {
+  let timer, request;
+  function stop() {
+    clearTimeout(timer);
+    request = null;
+  }
+  function offer(button, items, automatic) {
+    const queue = [...new Map(items.map(item => [orderKey(item), item])).values()].slice(0, 10);
+    button.hidden = !queue.length || !platform.recipeBook;
+    button.disabled = !!request;
+    button.textContent = request ? "核价中…" : "核对一档量";
+    if (button.hidden) return stop();
+    async function run() {
+      clearTimeout(timer);
+      if (request || !visible() || document.hidden) return;
+      const token = {};
+      request = token;
+      button.disabled = true;
+      button.textContent = "核价中…";
+      try {
+        await checkPrices(queue, details, () => token === request && visible() && !document.hidden);
+      } finally {
+        if (token === request) {
+          request = null;
+          if (visible()) redraw();
+        }
+      }
+    }
+    button.onclick = run;
+    if (automatic && !request) {
+      clearTimeout(timer);
+      timer = setTimeout(run, 450);
+    }
+  }
+  return { offer, stop };
+}
+
 function earnings(amount) {
   if (amount == null) return "收益待核";
   if (Math.abs(amount) < 0.005) return "持平 0 银";
@@ -4507,6 +5726,226 @@ function marketSummary(row, observe) {
     });
   });
   return box;
+}
+
+
+const gearLabels = {
+  dps: "普攻 DPS", hit: "命中", phys: "物防", magicDef: "魔防", dodge: "闪避", pierce: "穿透",
+  move: "招式伤害", ride: "骑行速度", speed: "工具速度", yield: "额外产量"
+};
+const gearPercent = stat => ["pierce", "move", "ride", "speed", "yield"].includes(stat);
+
+function metricChoices(slot) {
+  if (slot.startsWith("tool:")) return ["speed", "yield"];
+  if (slot === "mount") return ["ride"];
+  if (slot === "neck") return ["pierce", "move", "dps", "hit", "phys", "magicDef", "dodge"];
+  if (slot === "ring") return ["dps", "move", "hit", "phys", "magicDef", "dodge"];
+  if (slot === "main" || slot === "off") return ["dps", "hit", "phys", "magicDef", "dodge"];
+  return ["phys", "magicDef", "dodge", "hit", "dps"];
+}
+
+function gearLine(name, value, color = "") {
+  const line = element("div", null, "line");
+  const number = element("strong", value);
+  number.dataset.tone = color;
+  line.append(element("span", name), number);
+  return line;
+}
+
+function gearRouteBox(route, best) {
+  const box = element("div", null, "gear-route rank-price" + (best ? " selected" : ""));
+  const price = route.cost == null ? "无法估价" : (route.attempts ? "期望 " : "") + fmt(route.cost) + " 银";
+  box.append(gearLine(route.name, price, best ? "good" : ""));
+  const parts = [];
+  if (route.fees) parts.push("银费 " + fmt(route.fees));
+  for (const { item, need, price } of route.lines) {
+    const title = item.enhance || item.rarity !== "rarity-0" ? itemTitle(item) : item.name;
+    parts.push(title + " × " + fmt(need) + " @ " + (price == null ? "缺价" : fmt(price)));
+  }
+  if (parts.length) box.append(element("p", parts.join("，"), "hint"));
+  if (route.attempts) box.append(element("p", "无保护，平均 " + fmt(route.attempts) + " 次 · 失败归零", "hint"));
+  if (route.short.length) box.append(element("small", route.short.join("、") + " 左一不足，不参与推荐", "warn"));
+  if (route.pending.length) box.append(element("small", route.pending.join("、") + " 一档量待核"));
+  return box;
+}
+
+function gearCard(row, index, metric, expanded) {
+  const winner = index === 0 && row.score != null;
+  const card = markItem(element("article", null, "card pad stack rank-card gear-card" + (winner ? " winner" : "")), row.item);
+  const title = element("div", null, "heading");
+  const rank = row.score != null ? String(index + 1).padStart(2, "0") + "  " : "";
+  title.append(element("h2", rank + itemTitle(row.item)), element("small", row.piece.label + " " + row.piece.required + " 级"));
+  const unit = gearPercent(metric) ? "%" : "";
+  const change = fmt(row.before[metric]) + unit + " → " + fmt(row.after[metric]) + unit;
+  const gain = signed(row.gain) + (unit ? " 个百分点" : "");
+  card.append(title, gearLine(gearLabels[metric] + "　" + change, gain, tone(row.gain)));
+  const flags = [];
+  if (row.reason) flags.push(row.reason);
+  if (row.different) flags.push("跨流派，仅对照");
+  if (row.removed) flags.push("会卸下副手");
+  if (row.after.penalty) flags.push("混穿 −" + row.after.penalty + "%");
+  const losses = Object.entries(row.changes).filter(([key, value]) => key !== metric && value < 0);
+  if (losses.length) flags.push(lossText(losses));
+  if (flags.length) {
+    const note = element("p", flags.join(" · "), "hint");
+    note.dataset.tone = "warn";
+    card.append(note);
+  }
+  if (row.best) {
+    const { cost, name, pending, attempts } = row.best;
+    const price = (attempts || pending.length ? "约 " : "") + fmt(cost) + " 银";
+    const summary = gearLine(name + (pending.length ? " · 量待核" : ""), price);
+    summary.lastChild.classList.add("rank-score");
+    card.append(summary);
+    if (Number.isFinite(row.value)) {
+      const value = row.value < 0.01 ? "<0.01" : fmt(row.value);
+      card.append(element("p", "每千银提升 " + value + (unit ? " 个百分点" : " " + gearLabels[metric]), "hint"));
+    }
+  } else {
+    const partial = row.routes.find(route => route.short.length && route.cost != null);
+    const reason = partial ? "左一不足，约 " + fmt(partial.cost) + " 银" : row.routes.length ? "缺价，暂不排名" : "暂无可估路线";
+    card.append(element("p", reason, "hint"));
+  }
+  const result = row.payback;
+  if (result) {
+    const box = element("div", null, "gear-return");
+    const earned = result.income == null ? "待核价" : signed(result.income) + " 银/时";
+    const recovery = result.hours != null ? result.hours === 0 ? "无需投入" : "约 " + duration(result.hours * 3600) + " 回本"
+      : result.income != null && result.income <= 0 ? "净收益未增加" : "暂不估回本";
+    box.append(gearLine(fmt(result.before.option.seconds) + " → " + fmt(result.seconds) + " 秒/次", earned, tone(result.income)));
+    box.append(element("strong", recovery, "gold"));
+    if (result.notes.length) box.append(element("p", result.notes.join(" · "), "hint"));
+    card.append(box);
+  }
+  const detail = element("details", null, "gear-details");
+  const key = row.slot + itemKey(row.item);
+  detail.open = expanded.has(key);
+  detail.addEventListener("toggle", () => {
+    if (!detail.isConnected) return;
+    if (detail.open) expanded.add(key);
+    else expanded.delete(key);
+  });
+  detail.append(element("summary", "属性与花费明细" + (row.routes.length ? " · " + row.routes.length + " 条路线" : "")));
+  const lines = element("div", null, "stack small-gap");
+  if (row.slot === "main") {
+    const percent = Number.isFinite(row.percent) ? "（" + signed(row.percent) + "%）" : "";
+    lines.append(gearLine("理论攻击", fmt(row.before.attack) + " → " + fmt(row.after.attack)),
+      gearLine("普攻间隔", fmt(row.before.interval) + " → " + fmt(row.after.interval) + " 秒"),
+      gearLine("理论普攻 DPS", fmt(row.before.dps) + " → " + fmt(row.after.dps) + percent));
+  }
+  for (const [stat, diff] of Object.entries(row.changes)) {
+    if (!diff || (row.slot === "main" && stat === "dps")) continue;
+    const unit = gearPercent(stat) ? "%" : "";
+    lines.append(gearLine(gearLabels[stat], fmt(row.before[stat]) + unit + " → " + fmt(row.after[stat]) + unit, tone(diff)));
+  }
+  if (result) {
+    lines.append(gearLine("每小时次数", fmt(result.before.runs) + " → " + fmt(result.after.runs)));
+    lines.append(gearLine("每小时预计产量", fmt(result.before.units) + " → " + fmt(result.after.units)));
+    if (result.income != null) lines.append(gearLine("每小时净银", fmt(result.before.profit) + " → " + fmt(result.after.profit)));
+  }
+  for (const route of row.routes) lines.append(gearRouteBox(route, row.best === route));
+  if (row.unavailable.length) lines.append(element("p", row.unavailable.join(" · "), "hint"));
+  detail.append(lines);
+  card.append(detail);
+  return card;
+}
+
+function lossText(losses) {
+  return losses.map(([stat, value]) => gearLabels[stat] + " " + signed(value) + (gearPercent(stat) ? " 点" : "")).join("、");
+}
+
+function createLoadout({ data, details, refresh }) {
+  const expanded = new Set();
+  const probe = createDepthProbe(details, () => !byId("rankPane").hidden && !byId("gearFilters").hidden, () => refresh(false, false));
+  function display(limit, automatic) {
+    const { live, state, stock, owned } = data();
+    const { library, gear } = live;
+    const select = byId("gearSlot");
+    const slots = [...gear?.slots ?? []].sort(([first], [second]) => Number(first.startsWith("tool:")) - Number(second.startsWith("tool:")));
+    const slot = setChoices(select, slots, select.value || "main");
+    const isTool = slot.startsWith("tool:");
+    byId("gearWorkField").hidden = byId("gearSaleField").hidden = !isTool;
+    byId("gearWallet").disabled = stock.silver == null;
+    const stat = byId("gearMetric");
+    const metric = setChoices(stat, metricChoices(slot).map(name => [name, gearLabels[name]]), stat.value);
+    const orders = [["value", "性价比"], ["power", "提升最多"], ["price", "花费最少"]];
+    if (isTool) orders.push(["return", "回本最快"]);
+    const order = setChoices(byId("gearOrder"), orders, byId("gearOrder").value);
+    const budgetField = byId("gearBudget");
+    const budget = parseValue(budgetField.value, "count");
+    let error = "";
+    if (!slot || !library) error = "进入角色后自动读取装备、工具和技能。";
+    else if (budgetField.value.trim() && budget == null) error = "预算请填整数银币，或留空不限。";
+    const prior = gear?.current[slot]?.item;
+    put("gearCurrent", !slot ? "" : "当前 · " + (prior ? itemTitle(prior) : "未装备") +
+      (stock.silver == null ? "" : "　余额 " + fmt(stock.silver) + " 银"));
+    const jobs = isTool ? library.options.filter(option => option.skillId === slot.slice(5) && !option.locked).reverse() : [];
+    const selector = byId("gearWork");
+    const code = setChoices(selector, jobs.map(job => [job.code, (job.code === live.work?.code ? "正在 · " : "") +
+      (job.place ?? job.name) + " · " + job.level + "级"]), selector.value || live.work?.code);
+    const job = jobs.find(option => option.code === code);
+    const side = byId("gearSale").value;
+    const prices = rankPrices(state.book, details);
+    const target = byId("gearTarget").value;
+    const candidates = error ? [] : gearCandidates({
+      gear, slot, library, stock, owned, book: state.book, prices, enhance: target === "" ? null : Number(target)
+    });
+    if (job) {
+      for (const change of candidates) change.payback = toolReturn(change, job, prices, side, change.best?.cost);
+    }
+    const rows = rankGear(candidates, {
+      metric, order, budget, all: byId("gearScope").value === "all", search: byId("gearSearch").value.trim()
+    });
+    const count = rows.filter(row => row.score != null).length;
+    put("rankCount", count + " 已排名 / " + rows.length + " 项");
+    const status = isTool ? !job ? "没有已解锁的同技能工作，暂不估回本。" : side === "ask" ? "假设全部挂售成交，非即时收益。"
+      : side === "bid" ? "只计右一收量，余货不计。" : "按商人整批回收估算。"
+      : "同部位比较，点开卡片看买、做、强化。";
+    put("gearStatus", error ? "" : status);
+    const pending = [];
+    if (live.sync?.auto && !error) {
+      function request(item, side) {
+        const quote = prices.lookup(item);
+        if (quote?.[side] && quote[side].quantity == null && quote.source !== "depth") pending.push(item);
+      }
+      if (job) {
+        if (side === "bid") for (const item of job.products ?? [job]) request(item, "bid");
+        for (const item of job.materials) request(item, "ask");
+      }
+      for (const row of rows.slice(0, limit)) {
+        for (const route of row.routes) {
+          if (route.cost == null || route.short.length) continue;
+          for (const line of route.lines) if (line.need > 1) request(line.item, "ask");
+        }
+      }
+    }
+    probe.offer(byId("gearVerify"), pending, automatic);
+    paintRows("rank", rows, limit, (row, index) => gearCard(row, index, metric, expanded),
+      error || "没有符合条件的装备。换个属性、放宽预算，或选「全部对照」。");
+  }
+  function start() {
+    const targets = Array.from({ length: 21 }, (_, level) => [String(level), "+" + level]);
+    setChoices(byId("gearTarget"), [["", "现有规格"], ...targets], "");
+    for (const id of ["gearSlot", "gearTarget", "gearMetric", "gearOrder", "gearWork", "gearSale", "gearBudget", "gearScope", "gearSearch"]) {
+      const field = byId(id);
+      field.addEventListener(field.tagName === "INPUT" ? "input" : "change", () => {
+        if (id === "gearSlot") {
+          byId("gearMetric").value = byId("gearWork").value = byId("gearSearch").value = "";
+          expanded.clear();
+        }
+        probe.stop();
+        validate(field);
+        refresh(true, true);
+      });
+    }
+    byId("gearWallet").addEventListener("click", () => {
+      const field = byId("gearBudget");
+      field.value = String(data().stock.silver ?? "");
+      validate(field);
+      refresh(true, true);
+    });
+  }
+  return { start, display, stop: probe.stop, reset() { probe.stop(); expanded.clear(); } };
 }
 
 
@@ -4809,6 +6248,10 @@ function createWorkshop({ data, saveOptions, saveStars, showPane, openRecipes, o
 
   const expanded = new Set();
   const details = new Map();
+  const loadout = createLoadout({ data, details, refresh(automatic, reset) {
+    if (reset) rankLimit = stepSize;
+    displayRanks(automatic);
+  } });
   let checking;
   let delay;
 
@@ -4833,6 +6276,7 @@ function createWorkshop({ data, saveOptions, saveStars, showPane, openRecipes, o
   }
 
   function resetRanks() {
+    loadout.reset();
     checking = null;
     clearTimeout(delay);
     expanded.clear();
@@ -4840,6 +6284,17 @@ function createWorkshop({ data, saveOptions, saveStars, showPane, openRecipes, o
   }
 
   function displayRanks(automatic = true) {
+    const gearMode = rankMode === "gear";
+    pressGroup("rank-mode", rankMode);
+    put("rankTitle", gearMode ? "换装与回本" : "收益对比");
+    byId("workFilters").hidden = byId("workNote").hidden = gearMode;
+    byId("gearFilters").hidden = !gearMode;
+    if (gearMode) {
+      if (visibleMarkets) visibleMarkets.disconnect();
+      byId("skillLeaders").hidden = true;
+      return loadout.display(rankLimit, automatic);
+    }
+    loadout.stop();
     const { live, state } = data();
     displayFallback(live);
     const { library } = live;
@@ -4850,7 +6305,6 @@ function createWorkshop({ data, saveOptions, saveStars, showPane, openRecipes, o
     const byCode = new Map(options.map(option => [option.code, option]));
     const pool = picks ? state.options.map(option => option.code ? byCode.get(option.code) ?? option : option)
       : options.filter(option => passes(option, scope));
-    pressGroup("rank-mode", rankMode);
     const skill = setSkills("rankSkill", pool, !upgrade, library);
     const target = rankTarget(skill, upgrade, library);
     const candidates = pool.filter(option => !skill || option.skill === skill);
@@ -4929,16 +6383,18 @@ function createWorkshop({ data, saveOptions, saveStars, showPane, openRecipes, o
 
   function show() {
     atlas.show();
-    if (byId("rankPane").hidden) { checking = null; clearTimeout(delay); }
+    if (byId("rankPane").hidden) { checking = null; clearTimeout(delay); loadout.stop(); }
     if (!byId("rankPane").hidden) displayRanks();
   }
 
-  function observe(prices, inventory, formulas, progress) {
+  function observe(prices, inventory, formulas, progress, gearChanged) {
     const { live } = data();
     if (formulas || inventory || prices) atlas.show();
     const ready = byId("rankScope").value === "ready";
     if (!byId("rankPane").hidden) {
-      if (prices || formulas || (inventory && ready) || (progress && rankMode === "upgrade")) displayRanks();
+      if (rankMode === "gear") {
+        if (prices || formulas || inventory || gearChanged) displayRanks(prices || formulas || gearChanged);
+      } else if (prices || formulas || (inventory && ready) || (progress && rankMode === "upgrade")) displayRanks();
       else displayFallback(live);
     }
     if (byId("picker").open && (formulas || prices || inventory)) {
@@ -4974,6 +6430,7 @@ function createWorkshop({ data, saveOptions, saveStars, showPane, openRecipes, o
   }
 
   function start() {
+    loadout.start();
     for (const button of all("[data-rank-mode]")) button.addEventListener("click", () => {
       checking = null;
       clearTimeout(delay);
@@ -5062,6 +6519,43 @@ function stockRow(item, side, chooseSale) {
   return row;
 }
 
+function bankRow(item, chooseSale) {
+  const { advice, free, quote } = item;
+  const card = markItem(element("div", null, "stock-row bank-row"), item);
+  const amounts = ["仓库 " + fmt(item.total)];
+  if (item.locked) amounts.push("锁定 " + fmt(item.locked));
+  if (item.reserved) amounts.push("预留 " + fmt(item.reserved));
+  amounts.push("可卖 " + fmt(free));
+  const head = element("div", null, "heading");
+  const title = itemTitle(item);
+  head.append(free ? action(title, () => chooseSale(item, free)) : element("strong", title));
+  const total = advice?.net == null ? free ? "待核价" : "保留" :
+    (advice.estimated ? "约 " : "") + fmt(advice.net) + " 银";
+  head.append(element("strong", total, advice?.net != null ? "gold" : "muted"));
+  card.append(head, element("small", amounts.join(" · ")));
+  if (!advice) return card;
+  const plan = [];
+  if (advice.useBid) {
+    plan.push("右一 " + fmt(advice.count) + " 件，税后 " + fmt(advice.market));
+    if (advice.unsold) plan.push("剩 " + fmt(advice.unsold) + " 件保留");
+    else if (advice.count < free) plan.push("余下卖商人 " + fmt(advice.leftover));
+    if (advice.advantage > 0) plan.push("比全卖商人多 " + fmt(advice.advantage));
+  } else if (advice.vendor != null) plan.push(advice.pending || advice.unknown ? "商人可收 " + fmt(free) + " 件" : "全卖商人");
+  if (advice.pending) plan.push("右一量待核，暂不计");
+  else if (advice.unknown) plan.push("市场缺价");
+  else if (!item.tradable) plan.push("不可交易");
+  else if (!quote?.bid) plan.push("暂无收购");
+  const decision = element("p", plan.join(" · "), "bank-plan");
+  if (advice.useBid) decision.dataset.tone = "good";
+  card.append(decision);
+  const comparison = [advice.blocked ? "商人不收" : advice.vendor == null ? "商人价未知" :
+    "全卖商人 " + (quote.merchantEstimated ? "约 " : "") + fmt(advice.vendor)];
+  if (item.tradable && quote?.bid) comparison.push("右一 " + fmt(quote.bid.price) + " × " + (quote.bid.quantity == null ? "?" : fmt(quote.bid.quantity)));
+  if (advice.listing != null) comparison.push("若左一全成交 " + fmt(advice.listing));
+  card.append(element("small", comparison.join(" · ")));
+  return card;
+}
+
 function mergeInventory(stock, inventory, now) {
   const visible = Object.keys(inventory.sources);
   let changed = stock.visible.join() !== visible.join() || stock.filtered !== inventory.filtered;
@@ -5093,6 +6587,10 @@ function createJournal({ showPane, applyQuote, transferOption, updatePrices, cho
   let stock = freshStock();
   let demoBackup;
   let worthSide = "bid";
+  let stockMode = "detail";
+  const bankDetails = new Map();
+  const bankProbe = createDepthProbe(bankDetails, () => !demoBackup && stockMode === "bank" && !byId("worthPane").hidden,
+    () => displayWorth(false));
   let owned = availableStock(stock);
   let adviser = buildAdviser(null, stock, owned);
   let bookLimit = stepSize;
@@ -5164,7 +6662,26 @@ function createJournal({ showPane, applyQuote, transferOption, updatePrices, cho
     paintRows("book", rows, bookLimit, priceRow, search ? "没有匹配的商品" : empty);
   }
 
-  function displayWorth() {
+  function displayBank(search, automatic) {
+    const prices = rankPrices(state.book, bankDetails);
+    const rows = bankSuggestions(stock, adviser, live.library, prices)
+      .filter(item => (itemTitle(item) + "仓库").toLowerCase().includes(search));
+    const net = rows.reduce((sum, row) => sum + (row.advice?.net ?? 0), 0);
+    const pending = rows.filter(row => row.advice?.pending);
+    const unsold = rows.filter(row => row.advice?.unsold > 0).length;
+    const warning = !demoBackup && stock.sources.bank && (!stock.sources.bank.direct || !stock.visible.includes("bank"))
+      ? "快照可能未反映最新锁定或委托。" : "";
+    const pendingOnly = rows.some(row => row.free) && !rows.some(row => row.advice?.net != null);
+    put("bankNet", pendingOnly ? "到手金额待核" : (search ? "匹配项" : "已知") + "到手约 " + fmt(net) + " 银");
+    put("bankHint", warning + "只算仓库，扣锁定和已接委托预留。按右一已知量扣税 3%，剩余与商人整批回收比较；挂售不计入。" +
+      (pending.length ? pending.length + " 种收量待核。" : "") + (unsold ? unsold + " 种有余货。" : "") + "点物品名试算。");
+    const checks = !demoBackup && live.sync?.auto ? rows.slice(0, stockLimit).filter(row => row.advice?.pending) : [];
+    bankProbe.offer(byId("bankVerify"), checks, automatic);
+    paintRows("stock", rows, stockLimit, item => bankRow(item, chooseSale), search ? "没有匹配的仓库物品" :
+      stock.sources.bank ? "仓库暂无物品。" : "尚未读取仓库。进入角色后会自动同步。");
+  }
+
+  function displayWorth(automatic = true) {
     pressGroup("worth-side", worthSide);
     const result = evaluateWorth(stock, state.book, worthSide);
     const count = Object.keys(stock.sources).length;
@@ -5212,6 +6729,10 @@ function createJournal({ showPane, applyQuote, transferOption, updatePrices, cho
     put("stockHint", (stock.owner ? stock.owner + " · " : "") + help + "库存只留在本页。", stock.filtered ? "warn" : "");
     byId("clearInventory").disabled = !count && stock.silver == null;
     const search = byId("stockSearch").value.trim().toLowerCase();
+    pressGroup("stock-mode", stockMode);
+    byId("bankSummary").hidden = stockMode !== "bank";
+    if (stockMode === "bank") return displayBank(search, automatic);
+    bankProbe.stop();
     const rows = result.rows.filter(item => {
       const locations = Object.keys(item.locations).map(key => sourceNames[key]).join("");
       return (itemTitle(item) + locations).toLowerCase().includes(search);
@@ -5222,6 +6743,7 @@ function createJournal({ showPane, applyQuote, transferOption, updatePrices, cho
   function show() {
     if (!byId("salePane").hidden) displayBook();
     if (!byId("worthPane").hidden) displayWorth();
+    else bankProbe.stop();
     workshop.show();
     adventure.show();
   }
@@ -5231,6 +6753,7 @@ function createJournal({ showPane, applyQuote, transferOption, updatePrices, cho
     const minute = Math.floor(now / 60000);
     let pricesChanged = lastMinute !== minute;
     const formulas = status.library?.options !== live.library?.options;
+    const gearChanged = status.gear !== live.gear || status.work?.code !== live.work?.code;
     const progress = status.library?.skills !== live.library?.skills;
     const socialChanged = status.adventure?.socialKey !== live.adventure?.socialKey ||
       status.adventure?.people !== live.adventure?.people;
@@ -5239,6 +6762,8 @@ function createJournal({ showPane, applyQuote, transferOption, updatePrices, cho
     lastMinute = minute;
     if (!demoBackup && status.site !== site && records.has(status.site)) {
       site = status.site;
+      bankProbe.stop();
+      bankDetails.clear();
       state = records.get(site);
       lastCatalog = null;
       stock = freshStock();
@@ -5248,6 +6773,8 @@ function createJournal({ showPane, applyQuote, transferOption, updatePrices, cho
     if ((status.page && page !== status.page) || (status.connection === "login" && live.connection !== "login") ||
         (status.inventory?.owner && stock.owner && status.inventory.owner !== stock.owner)) {
       state.recent = [];
+      bankProbe.stop();
+      bankDetails.clear();
       workshop.reset();
       adventure.reset();
       stock = freshStock();
@@ -5274,19 +6801,21 @@ function createJournal({ showPane, applyQuote, transferOption, updatePrices, cho
     if (stockChanged) owned = availableStock(stock);
     if (stockChanged || socialChanged || formulas) adviser = buildAdviser(live.adventure, stock, owned);
     if (pricesChanged && !byId("salePane").hidden) displayBook();
-    if ((pricesChanged || stockChanged || formulas) && !byId("worthPane").hidden) displayWorth();
+    if ((pricesChanged || stockChanged || formulas || socialChanged) && !byId("worthPane").hidden) displayWorth(pricesChanged || formulas);
     const changes = { pricesChanged, stockChanged: stockChanged || socialChanged, formulas, progress, socialChanged, routeChanged };
-    workshop.observe(pricesChanged, changes.stockChanged, formulas, progress);
+    workshop.observe(pricesChanged, changes.stockChanged, formulas, progress, gearChanged);
     adventure.observe(changes);
-    if (!demoBackup) platform.renderInline?.(status, state.book, stock, pricesChanged || changes.stockChanged || formulas, pricesChanged, adviser.hints);
+    if (!demoBackup) platform.renderInline?.(status, state.book, stock, pricesChanged || changes.stockChanged || formulas || gearChanged, pricesChanged, adviser);
     return changes;
   }
 
   function demo(status) {
+    bankProbe.stop();
+    bankDetails.clear();
     const fields = ["stockSearch", "bookSearch"];
     const values = status ? { stockSearch: "", bookSearch: "" } : demoBackup.values;
     if (!status) {
-      ({ state, stock, live, owned, adviser, worthSide, bookLimit, stockLimit } = demoBackup);
+      ({ state, stock, live, owned, adviser, worthSide, stockMode, bookLimit, stockLimit } = demoBackup);
       demoBackup = null;
       workshop.preview(false);
       adventure.reset();
@@ -5294,10 +6823,11 @@ function createJournal({ showPane, applyQuote, transferOption, updatePrices, cho
     } else {
       workshop.preview(true);
       demoBackup = {
-        state, stock, live, owned, adviser, worthSide, bookLimit, stockLimit,
+        state, stock, live, owned, adviser, worthSide, stockMode, bookLimit, stockLimit,
         values: Object.fromEntries(fields.map(id => [id, byId(id).value]))
       };
       worthSide = "bid";
+      stockMode = "detail";
       bookLimit = stockLimit = stepSize;
       stock = freshStock();
       state = { book: new PriceBook(), options: [], stars: [], recent: [] };
@@ -5349,12 +6879,14 @@ function createJournal({ showPane, applyQuote, transferOption, updatePrices, cho
   }
 
   function refreshBook() {
+    bankProbe.stop();
+    bankDetails.clear();
     save("prices");
     updatePrices({ pricesChanged: true });
     displayBook();
     workshop.observe(true);
     adventure.observe({ pricesChanged: true });
-    if (!demoBackup) platform.renderInline?.(live, state.book, stock, true, true, adviser.hints);
+    if (!demoBackup) platform.renderInline?.(live, state.book, stock, true, true, adviser);
   }
 
   async function importPrices(event) {
@@ -5396,9 +6928,15 @@ function createJournal({ showPane, applyQuote, transferOption, updatePrices, cho
       worthSide = button.dataset.worthSide;
       displayWorth();
     });
+    for (const button of all("[data-stock-mode]")) button.addEventListener("click", () => {
+      bankProbe.stop();
+      stockMode = button.dataset.stockMode;
+      stockLimit = stepSize;
+      displayWorth();
+    });
     byId("bookSearch").addEventListener("input", () => { bookLimit = stepSize; displayBook(); });
     byId("bookMore").addEventListener("click", () => { bookLimit += stepSize; displayBook(); });
-    byId("stockSearch").addEventListener("input", () => { stockLimit = stepSize; displayWorth(); });
+    byId("stockSearch").addEventListener("input", () => { bankProbe.stop(); stockLimit = stepSize; displayWorth(); });
     byId("stockMore").addEventListener("click", () => { stockLimit += stepSize; displayWorth(); });
     byId("toBook").addEventListener("click", () => marketPage("book"));
     byId("importPrices").addEventListener("click", () => byId("priceFile").click());
@@ -5417,7 +6955,7 @@ function createJournal({ showPane, applyQuote, transferOption, updatePrices, cho
       displayWorth();
       workshop.observe(false, true);
       adventure.observe({ stockChanged: true });
-      if (!demoBackup) platform.renderInline?.(live, state.book, stock, true, false, adviser.hints);
+      if (!demoBackup) platform.renderInline?.(live, state.book, stock, true, false, adviser);
     }));
     byId("cancelClear").addEventListener("click", () => byId("clearDialog").close());
     byId("confirmClear").addEventListener("click", () => {
@@ -6210,8 +7748,9 @@ function showSale() {
   showPane("sale", true);
 }
 
-function chooseSale(item) {
+function chooseSale(item, quantity) {
   drafts.sale = { ...defaults.sale, ...saleItem(item), basis: "auto", side: "auto" };
+  if (Number.isSafeInteger(quantity) && quantity > 0) drafts.sale.quantity = String(quantity);
   showSale();
 }
 

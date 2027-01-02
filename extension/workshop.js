@@ -2,6 +2,7 @@ import { platform } from "./platform.js";
 import { earnings, rankPrices, checkItems, checkPrices, priceBreakdown, marketSummary } from "./ranking.js";
 import { byId, all, fmt, tone, put, toast, validate, element, action, markItem, paintRows, pressGroup, stepSize } from "./view.js";
 import { createRecipeAtlas } from "./recipes.js";
+import { createLoadout } from "./loadout.js";
 import { parseValue, experienceTo } from "./calculations.js";
 import { itemKey, itemTitle, expired, evaluateOption, craftIndex, gatheringIncome, rankExperience, workOption, optionKey, stockTurns } from "./economy.js";
 
@@ -304,6 +305,10 @@ export function createWorkshop({ data, saveOptions, saveStars, showPane, openRec
 
   const expanded = new Set();
   const details = new Map();
+  const loadout = createLoadout({ data, details, refresh(automatic, reset) {
+    if (reset) rankLimit = stepSize;
+    displayRanks(automatic);
+  } });
   let checking;
   let delay;
 
@@ -328,6 +333,7 @@ export function createWorkshop({ data, saveOptions, saveStars, showPane, openRec
   }
 
   function resetRanks() {
+    loadout.reset();
     checking = null;
     clearTimeout(delay);
     expanded.clear();
@@ -335,6 +341,17 @@ export function createWorkshop({ data, saveOptions, saveStars, showPane, openRec
   }
 
   function displayRanks(automatic = true) {
+    const gearMode = rankMode === "gear";
+    pressGroup("rank-mode", rankMode);
+    put("rankTitle", gearMode ? "换装与回本" : "收益对比");
+    byId("workFilters").hidden = byId("workNote").hidden = gearMode;
+    byId("gearFilters").hidden = !gearMode;
+    if (gearMode) {
+      if (visibleMarkets) visibleMarkets.disconnect();
+      byId("skillLeaders").hidden = true;
+      return loadout.display(rankLimit, automatic);
+    }
+    loadout.stop();
     const { live, state } = data();
     displayFallback(live);
     const { library } = live;
@@ -345,7 +362,6 @@ export function createWorkshop({ data, saveOptions, saveStars, showPane, openRec
     const byCode = new Map(options.map(option => [option.code, option]));
     const pool = picks ? state.options.map(option => option.code ? byCode.get(option.code) ?? option : option)
       : options.filter(option => passes(option, scope));
-    pressGroup("rank-mode", rankMode);
     const skill = setSkills("rankSkill", pool, !upgrade, library);
     const target = rankTarget(skill, upgrade, library);
     const candidates = pool.filter(option => !skill || option.skill === skill);
@@ -424,16 +440,18 @@ export function createWorkshop({ data, saveOptions, saveStars, showPane, openRec
 
   function show() {
     atlas.show();
-    if (byId("rankPane").hidden) { checking = null; clearTimeout(delay); }
+    if (byId("rankPane").hidden) { checking = null; clearTimeout(delay); loadout.stop(); }
     if (!byId("rankPane").hidden) displayRanks();
   }
 
-  function observe(prices, inventory, formulas, progress) {
+  function observe(prices, inventory, formulas, progress, gearChanged) {
     const { live } = data();
     if (formulas || inventory || prices) atlas.show();
     const ready = byId("rankScope").value === "ready";
     if (!byId("rankPane").hidden) {
-      if (prices || formulas || (inventory && ready) || (progress && rankMode === "upgrade")) displayRanks();
+      if (rankMode === "gear") {
+        if (prices || formulas || inventory || gearChanged) displayRanks(prices || formulas || gearChanged);
+      } else if (prices || formulas || (inventory && ready) || (progress && rankMode === "upgrade")) displayRanks();
       else displayFallback(live);
     }
     if (byId("picker").open && (formulas || prices || inventory)) {
@@ -469,6 +487,7 @@ export function createWorkshop({ data, saveOptions, saveStars, showPane, openRec
   }
 
   function start() {
+    loadout.start();
     for (const button of all("[data-rank-mode]")) button.addEventListener("click", () => {
       checking = null;
       clearTimeout(delay);

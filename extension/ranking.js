@@ -51,6 +51,43 @@ export async function checkPrices(items, details, active) {
   await Promise.all([worker(), worker(), worker()]);
 }
 
+export function createDepthProbe(details, visible, redraw) {
+  let timer, request;
+  function stop() {
+    clearTimeout(timer);
+    request = null;
+  }
+  function offer(button, items, automatic) {
+    const queue = [...new Map(items.map(item => [orderKey(item), item])).values()].slice(0, 10);
+    button.hidden = !queue.length || !platform.recipeBook;
+    button.disabled = !!request;
+    button.textContent = request ? "核价中…" : "核对一档量";
+    if (button.hidden) return stop();
+    async function run() {
+      clearTimeout(timer);
+      if (request || !visible() || document.hidden) return;
+      const token = {};
+      request = token;
+      button.disabled = true;
+      button.textContent = "核价中…";
+      try {
+        await checkPrices(queue, details, () => token === request && visible() && !document.hidden);
+      } finally {
+        if (token === request) {
+          request = null;
+          if (visible()) redraw();
+        }
+      }
+    }
+    button.onclick = run;
+    if (automatic && !request) {
+      clearTimeout(timer);
+      timer = setTimeout(run, 450);
+    }
+  }
+  return { offer, stop };
+}
+
 export function earnings(amount) {
   if (amount == null) return "收益待核";
   if (Math.abs(amount) < 0.005) return "持平 0 银";

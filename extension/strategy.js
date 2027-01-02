@@ -81,6 +81,7 @@ function collectSupplies(stock) {
     }
   }
   const reserved = new Map();
+  const bankReserved = new Map();
   const demands = new Map();
   function unreserved(name) {
     if (!complete("bag") || !complete("bank")) return null;
@@ -102,6 +103,7 @@ function collectSupplies(stock) {
         entry.left -= used;
         const key = itemKey(entry);
         reserved.set(key, (reserved.get(key) ?? 0) + used);
+        if (source === "bank") bankReserved.set(key, (bankReserved.get(key) ?? 0) + used);
       }
       row[source] = complete(source) || !remaining ? before - remaining : null;
     }
@@ -109,7 +111,8 @@ function collectSupplies(stock) {
     row.short = complete("bag") && complete("bank") ? remaining : null;
     if (row.bag === row.need && !row.reason) row.status = "待交";
   }
-  const held = item => !item?.name ? 0 : reserved.get(itemKey({ ...item, rarity: item.rarity || "rarity-0" })) ?? 0;
+  const held = (item, source) => !item?.name ? 0 :
+    (source === "bank" ? bankReserved : reserved).get(itemKey({ ...item, rarity: item.rarity || "rarity-0" })) ?? 0;
   return { allocate, unreserved, held, demands };
 }
 

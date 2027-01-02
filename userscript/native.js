@@ -1,3 +1,60 @@
+function createClanMarketLinks() {
+  const selector = ".clan-sheet .ib-narrow > .ib-give";
+  const marker = "[data-wr-clan-market]";
+  let panel;
+
+  function navigation() {
+    if (!panel?.isConnected || panel.querySelector("fieldset[disabled]")) return;
+    return gameMarketNavigation(panel.closest(".ui-root"));
+  }
+
+  function open(event) {
+    event.stopPropagation();
+    const button = event.currentTarget;
+    const row = button.parentElement;
+    const id = button.dataset.wrClanMarket;
+    if (!row || !panel?.contains(row) || row.dataset.row !== id || !visibleGameEntry(row)) return;
+    const market = navigation();
+    if (!market?.supports(id)) return;
+    const hasAmount = Array.from(panel.querySelectorAll('.ib-pick input[type="number"]')).some(input => Number(input.value) > 0);
+    if (hasAmount && !window.confirm("前往市场可能会清空已填写的捐献数量。仍要前往吗？")) return;
+    market.open(id);
+  }
+
+  return body => {
+    const current = body && Array.from(body.querySelectorAll(selector)).find(visibleGameEntry);
+    if (current !== panel) {
+      panel?.querySelectorAll(marker).forEach(button => button.remove());
+      panel = current;
+    }
+    if (!panel) return;
+    const market = navigation();
+    for (const row of panel.querySelectorAll(".ib-give-list .ib-mat")) {
+      const id = row.dataset.row;
+      const previous = row.querySelector(marker);
+      const icon = market?.supports(id) && row.querySelector(":scope > .icon");
+      if (icon && previous?.dataset.wrClanMarket === id) continue;
+      previous?.remove();
+      if (!icon) continue;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.dataset.wrClanMarket = id;
+      button.title = "前往市场：" + (row.querySelector(".ib-line > span")?.firstChild?.textContent.trim() || id);
+      button.setAttribute("aria-label", button.title);
+      button.style.cssText = "position:absolute;top:calc(4px * var(--k,1));left:calc(4px * var(--k,1));" +
+        "width:calc(40px * var(--k,1));height:calc(42px * var(--k,1));display:flex;align-items:end;justify-content:center;" +
+        "padding:0;border:0;background:transparent;cursor:pointer;touch-action:manipulation";
+      const badge = document.createElement("span");
+      badge.textContent = "市场";
+      badge.style.cssText = "font-size:max(10px,calc(11px * var(--k,1)));line-height:1.15;white-space:nowrap;padding:0 3px;" +
+        "color:var(--ui-accent,#ddb96d);background:var(--ui-input,#1c141b);border:1px solid var(--line,#84553a);border-radius:3px";
+      button.append(badge);
+      button.addEventListener("click", open);
+      icon.after(button);
+    }
+  };
+}
+
 function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, containEvents, syncEntry }, styles) {
   function createStrip(id) {
     const host = document.createElement("div");
@@ -16,6 +73,8 @@ function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, cont
 
   const { host: strip, row } = createStrip("wildreach-inline");
   const { host: entry, row: entryRow } = createStrip("wildreach-inventory-entry");
+  const renderClanMarket = createClanMarketLinks();
+  const renderCover = createCoverImporter(createStrip("wildreach-cover-entry"), sheet.getRootNode());
   entry.dataset.location = "tabs";
 
   function control(className) {
@@ -138,6 +197,8 @@ function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, cont
   function render({ status, book, stock } = {}, changed, bar) {
     if (changed) worth = validPrices = undefined;
     const mounted = mount(status, bar);
+    renderClanMarket(mounted?.body);
+    renderCover();
     if (!mounted) return;
     const { body, location } = mounted;
     const { job, market, selection } = status;

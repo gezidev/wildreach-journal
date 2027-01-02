@@ -776,8 +776,9 @@ function showSale() {
   showPane("sale", true);
 }
 
-function chooseSale(item) {
+function chooseSale(item, quantity) {
   drafts.sale = { ...defaults.sale, ...saleItem(item), basis: "auto", side: "auto" };
+  if (Number.isSafeInteger(quantity) && quantity > 0) drafts.sale.quantity = String(quantity);
   showSale();
 }
 

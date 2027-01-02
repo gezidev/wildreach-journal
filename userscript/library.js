@@ -10,7 +10,6 @@ function createWorkLibrary(content, labels, resolve) {
   const firstRecipe = new Map();
   const discounted = new Set();
   const bossDrops = new Set();
-  const feeRates = [0.772, 1.588, 2.74, 5.47, 9.101, 17.323, 32.9137];
   const mentors = { mining: "stone", herbalism: "mushroom", smithing: "dwarf", cooking: "vole", tailoring: "suman", hunting: "fox", woodworking: "treant" };
   const table = [];
   let previous;
@@ -22,7 +21,7 @@ function createWorkLibrary(content, labels, resolve) {
     if (definition.base && definition.tier) tiers.set(definition.base + "#" + definition.tier, id);
     const item = resolve(id, 0);
     if (!item) continue;
-    const entry = { ...item, id, art: definition.shopOf ?? definition.base ?? id };
+    const entry = { ...item, id, art: definition.shopOf ?? definition.base ?? id, tradable: !(definition.noTrade || definition.bound || definition.shopOf) };
     items.push(entry);
     byId.set(id, entry);
     if (!byName.has(item.name)) byName.set(item.name, entry);
@@ -84,7 +83,8 @@ function createWorkLibrary(content, labels, resolve) {
     if (!firstRecipe.has(recipe.output)) firstRecipe.set(recipe.output, recipe);
     const inputs = Object.entries(recipe.inputs);
     const unusual = recipe.talisman || recipe.upgrade;
-    if (!unusual && !("slot" in definitions[recipe.output]) && !inputs.some(([id]) => bossDrops.has(id))) discounted.add(recipe.output);
+    const yieldEligible = !unusual && !("slot" in definitions[recipe.output]) && !inputs.some(([id]) => bossDrops.has(id));
+    if (yieldEligible) discounted.add(recipe.output);
     const product = resolve(recipe.output, 0);
     const materials = inputs.map(([id, need]) => {
       const item = resolve(id, recipe.inputRarity?.[id] ?? 0);
@@ -106,7 +106,7 @@ function createWorkLibrary(content, labels, resolve) {
     if (!(base > 0 && labor > 0 && Number.isSafeInteger(fee) && fee >= 0)) continue;
     table.push({
       ...product, code: "craft:" + recipe.id, skillId: skill, kind: "制作", level, materials, fee,
-      line: recipe.line, output: recipe.outputQty ?? 1, baseSeconds: base * labor,
+      line: recipe.line, output: recipe.outputQty ?? 1, yieldEligible, baseSeconds: base * labor,
       baseXP: Math.round(base * 3 * (1 + (level - 1) * 1.25 / 74)) * labor
     });
   }
@@ -120,7 +120,7 @@ function createWorkLibrary(content, labels, resolve) {
     if (products.includes(null)) continue;
     table.push({
       ...products[0], code: "gather:" + node.id, skillId: node.skill, kind: "采集", level: node.level,
-      products, place: labels.get("site." + node.id), materials: [], output: 1, fee: 0,
+      products, place: labels.get("site." + node.id), materials: [], output: 1, yieldEligible: true, fee: 0,
       baseSeconds: node.baseMs / 1000, baseXP: node.xp,
       adjustment: node.stock > 0 && node.stepM > 0 ? node.stepM / 2.6 / node.stock : 0
     });
@@ -174,12 +174,12 @@ function createWorkLibrary(content, labels, resolve) {
         if (row.kind === "采集" && stacked?.includes(row.code.slice(7))) continue;
         const { skill, level, tool, other, experience } = factors.get(row.skillId);
         const bonus = Math.max(0, Math.min(level ?? 0, cap) - row.level) * 0.005;
-        const speed = additive ? 1 + bonus + other + tool : (1 + tool) * (1 + bonus + other);
-        const seconds = Math.round((row.baseSeconds / speed - (row.adjustment ?? 0)) * 10) / 10;
+        const speedBase = 1 + bonus + other;
+        const seconds = toolSeconds({ ...row, speedBase, additive }, tool);
         const locked = !level ? "未读取技能" : level < row.level ? "等级不足" : row.line && !unlocked(row.line) ? "羁绊未解锁" : "";
         const output = quantities ? row.output : 1;
         if (!(seconds > 0 && Number.isSafeInteger(output) && output > 0)) continue;
-        options.push({ ...row, skill, locked, output, seconds, experience: row.baseXP * experience });
+        options.push({ ...row, skill, locked, output, seconds, speedBase, additive, experience: row.baseXP * experience });
       }
     }
     formulaKey = key;

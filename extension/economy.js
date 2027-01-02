@@ -400,7 +400,7 @@ export function evaluateOption(option, book, side, target, recipes) {
   }
   const { time, missing, inputs, experience } = plan;
   const xpRate = !missing.size && experience > 0 && time > 0 ? experience * 60 / time : null;
-  const units = Math.floor(output * plan.runs);
+  const units = Math.floor(output * plan.runs) + (option.expectedExtra ?? 0) * plan.runs;
   if (!units || !Number.isSafeInteger(Math.ceil(time))) return invalid("有效产量或耗时不足");
   const notes = new Set();
   const uncertain = [];

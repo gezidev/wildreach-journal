@@ -370,6 +370,7 @@ function createWildreachReader(sendAlert, gameData) {
       status.sync = game.sync;
       status.catalog = game.catalog;
       status.library = game.library;
+      status.gear = game.gear;
       status.work = game.work;
       status.adventure = game.adventure;
     }
@@ -390,6 +391,15 @@ function createWildreachReader(sendAlert, gameData) {
 
   return {
     snapshot,
+    cell(slot) {
+      const craft = slot.closest(".craft-cell[data-cell]");
+      const caption = find(craft, ".craft-cell-name[title]")?.title;
+      const listing = find(slot, ".col-item .name") ?? find(slot.closest(".market-summary"), ".market-summary-text .item-name");
+      const value = caption || clean(listing?.textContent) || label(slot).replace(/\s+[\d,，]+$/, "");
+      const item = itemIdentity(value, rarityOf(slot) || rarityOf(listing) || rarityOf(craft), slot);
+      item.rarity ||= "rarity-0";
+      return item.name && item.name !== "未知物品" ? item : null;
+    },
     tooltip(head) {
       const title = find(head, ".tip-name");
       const grade = find(head, ".tip-rarity");

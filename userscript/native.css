@@ -46,6 +46,42 @@
   touch-action: none;
 }
 #wr-launcher { background: var(--card); border: 2px solid var(--wood); border-radius: 4px; }
+#wr-cover {
+  width: min(342px, 100vw - var(--safe-left) - var(--safe-right));
+  max-height: var(--free-space);
+  border: 2px solid var(--line);
+  overscroll-behavior: contain;
+  text-align: center;
+  font-size: 14px;
+}
+#wr-cover[open] { display: grid; gap: 10px; }
+#wr-cover .heading { margin: 0; }
+#wr-cover .hint { font-size: 13px; }
+#wr-cover .actions { gap: 6px; }
+#wr-cover button { min-height: 44px; padding-inline: 6px; touch-action: manipulation; }
+#wr-cover .primary { flex: 1.6; }
+#wr-cover .cover-frame {
+  position: relative;
+  width: min(100%, 242px, 44vh);
+  aspect-ratio: 1;
+  margin: auto;
+  overflow: hidden;
+  outline: 1px solid var(--line);
+  background: repeating-conic-gradient(#54404a 0 25%, #3d2d37 0 50%) 0 0 / calc(100% / 11) calc(100% / 11);
+}
+#wr-cover canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; }
+#wr-cover .cover-frame::after {
+  content: "";
+  position: absolute;
+  inset: calc(100% / 22) calc(200% / 22) calc(200% / 22) calc(100% / 22);
+  border-radius: 50%;
+  outline: 1px dashed var(--gold);
+  box-shadow: 0 0 0 140px #100a1599;
+}
+@media (max-height: 460px) and (min-width: 520px) {
+  #wr-cover:has(.cover-frame:not([hidden])) { width: min(548px, 94vw); grid-template-columns: min(38vw, 58vh, 220px) 1fr; align-items: center; }
+  #wr-cover .cover-frame { grid-column: 1; grid-row: 1 / span 4; width: 100%; }
+}
 #wr-panel main { max-width: 1040px; margin-inline: auto; container: pages / inline-size; }
 #wr-panel .bar { background: var(--card); padding-block: 4px; border-bottom: 1px solid var(--line); }
 #wr-panel h1 { color: var(--gold); font-size: 17px; }

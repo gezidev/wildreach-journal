@@ -1,55 +1,42 @@
 function createQuoteTips(readItem) {
   const selector = ".tip-head.item-head";
   const marker = "[data-wr-quotes]";
-  const formatter = new Intl.NumberFormat("zh-CN");
-  let book;
-  let hasPrices;
-  let hints;
+  let context;
 
   function paint(head) {
     const meta = head.querySelector(".item-head-text .item-head-meta");
-    const item = meta && book && readItem(head);
+    const item = meta && context && readItem(head);
     let strip = head.querySelector(marker);
     if (!item) {
       strip?.remove();
       return;
     }
-    const quote = book.lookup(item);
-    const ask = quote?.ask?.price;
-    const bid = quote?.bid?.price;
-    const notes = hints?.(item) ?? [];
-    const signature = JSON.stringify([item, ask, bid, hasPrices, quote?.source, notes]);
-    if (strip?.dataset.wrQuotes === signature && meta.nextElementSibling === strip) return;
+    const { status, adviser, market } = context;
+    const quote = market.prices.lookup(item);
+    const tradable = status.library?.byName.get(item.name)?.tradable !== false;
+    const comparison = status.gear?.compare(item);
+    const lines = nativeQuoteLines(quote, tradable, comparison, adviser?.hints(item) ?? []);
+    const signature = JSON.stringify([item, lines]);
+    market.probe(head, [item], () => paint(head));
+    if (strip?.dataset.wrQuotes === signature && strip.parentElement === meta.parentElement) return;
     if (!strip) {
       strip = document.createElement("div");
-      strip.style.cssText = "display:flex;flex-wrap:wrap;gap:2px .85em;margin-top:4px;line-height:1.35;font-size:var(--font-s,14px);pointer-events:none;flex-basis:100%";
+      strip.style.cssText = "display:flex;flex-wrap:wrap;gap:2px .8em;margin-top:4px;line-height:1.4;font-size:var(--font-s,14px);" +
+        "pointer-events:none;flex-basis:100%;min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere";
     }
     strip.dataset.wrQuotes = signature;
     strip.replaceChildren();
-    function label(caption, color) {
-      const span = document.createElement("span");
-      span.textContent = caption;
+    for (const [caption, color, full] of lines) {
+      const span = element("span", caption);
       span.style.color = color;
+      if (full) span.style.flexBasis = "100%";
       strip.append(span);
-      return span;
     }
-    const gold = "var(--ui-accent,#efc775)";
-    if (!hasPrices && !ask && !bid) label("市场价 · 在手札「市场」读取行情", gold);
-    else {
-      label("最低卖价 " + (ask ? formatter.format(ask) + " 银" : "暂无"), gold);
-      label("最高收购价 " + (bid ? formatter.format(bid) + " 银" : "暂无"), "var(--up,#b0e888)");
-      if (quote?.source === "list") label("列表参考", gold);
-    }
-    for (const note of notes) {
-      const warning = note.startsWith("忌送") || note.startsWith("交付") || note.startsWith("该物品");
-      const line = label(note, warning ? "var(--bad-on-wood,#ff9876)" : "var(--ui-text-soft,#d3c2b1)");
-      line.style.cssText += ";flex-basis:100%;white-space:normal;overflow-wrap:anywhere;font-size:.9em";
-    }
-    if (meta.nextElementSibling !== strip) meta.after(strip);
+    if (strip.parentElement !== meta.parentElement) meta.after(strip);
   }
 
   const changes = new MutationObserver(records => {
-    if (!book) return;
+    if (!context) return;
     const heads = new Set();
     for (const record of records) {
       const parent = record.target.nodeType === Node.ELEMENT_NODE ? record.target : record.target.parentElement;
@@ -67,14 +54,12 @@ function createQuoteTips(readItem) {
     }
     for (const head of heads) if (head.isConnected) paint(head);
   });
-  return (next, readHints, pricesChanged) => {
-    if (!book && next) changes.observe(document.body, {
+  return next => {
+    if (!context && next) changes.observe(document.body, {
       childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["class"]
     });
     if (!next) changes.disconnect();
-    hints = readHints;
-    if (pricesChanged || book !== next) hasPrices = next?.all().some(entry => !expired(entry) && (entry.ask || entry.bid));
-    book = next;
+    context = next;
     document.querySelectorAll(selector).forEach(paint);
   };
 }
@@ -287,7 +272,10 @@ function createUserscriptPanel(html, styles, icon, inlineStyles) {
   const gameData = createGameData();
   const reader = createWildreachReader(sendAlert, gameData);
   const renderTips = createQuoteTips(reader.tooltip);
+  const nativePrices = createNativePrices(gameData);
+  const renderInsights = createNativeInsights(reader.cell);
   let tipBook;
+  let tipMarket;
   let library;
   function pointedItem() {
     const local = shadow.querySelector("[data-wr-item]:hover") ?? shadow.querySelector("[data-wr-item]:focus-visible");
@@ -325,10 +313,16 @@ function createUserscriptPanel(html, styles, icon, inlineStyles) {
     root: shadow,
     site: location.hostname,
     available: true,
-    renderInline(status, book, stock, changed, pricesChanged = changed, readHints) {
+    renderInline(status, book, stock, changed, pricesChanged = changed, adviser) {
       const next = ["ready", "loading"].includes(status.connection) ? book : null;
       library = status.library;
-      if (next !== tipBook || changed) renderTips(next, readHints, pricesChanged);
+      const market = nativePrices(status, next);
+      if (market !== tipMarket || changed || pricesChanged) {
+        const context = market && { status, adviser, market };
+        renderTips(context);
+        renderInsights(context, changed || pricesChanged);
+      }
+      tipMarket = market;
       tipBook = next;
       inlineState = { status, book, stock };
       syncEntry(changed);
@@ -336,7 +330,9 @@ function createUserscriptPanel(html, styles, icon, inlineStyles) {
     preview(active) {
       if (active) {
         tipBook = null;
+        tipMarket = nativePrices(null, null);
         renderTips(null);
+        renderInsights(null);
         inlineState = undefined;
         syncEntry();
       }

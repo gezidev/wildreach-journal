@@ -16,7 +16,7 @@ const metadata = `// ==UserScript==
 // @name         荒野手札
 // @namespace    urn:wildreach-journal
 // @version      ${manifest.version}
-// @description  荒野放置增强：R 查来源、U 查用途、行情试算、身家与升级排行、送礼与顺路委托、出战检查、刷书比价。适配手机。
+// @description  荒野放置增强：R 查来源、U 查用途、行情与身家、升级与换装排行、工具回本、仓库出售、送礼与委托、公会预算、出战与刷书比价、唱片封面导入。适配手机。
 // @match        https://cn.wildreachidle.com/*
 // @match        https://wildreachidle.com/*
 // @exclude      https://cn.wildreachidle.com/legal/*
@@ -35,7 +35,7 @@ const metadata = `// ==UserScript==
 // @grant        GM_notification
 // ==/UserScript==`;
 
-const core = ["calculations", "economy", "view", "residents", "strategy", "adventure", "recipes", "ranking", "workshop", "journal", "panel"]
+const core = ["calculations", "economy", "equipment", "trading", "view", "residents", "strategy", "adventure", "recipes", "ranking", "loadout", "workshop", "journal", "panel"]
   .map(name => inline(`extension/${name}.js`)).join("\n\n");
 
 const args = [html, css, icon, source("userscript/inline.css")].map(value => JSON.stringify(value));
@@ -47,6 +47,8 @@ const body = [
   inline("userscript/combat.js"),
   inline("userscript/adventure-data.js"),
   inline("userscript/game-data.js"),
+  inline("userscript/insights.js"),
+  inline("userscript/cover.js"),
   inline("userscript/host.js"),
   inline("userscript/native.js"),
   `const platform = createUserscriptPanel(${args.join(",\n")});`,

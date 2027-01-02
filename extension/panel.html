@@ -106,7 +106,7 @@
         <button class="shortcut" data-goto="batch"><svg><use href="#hammer"/></svg>制作缺料与成本<svg><use href="#arrow"/></svg></button>
         <button class="shortcut" data-goto="sale"><svg><use href="#coins"/></svg>市场税后利润<svg><use href="#arrow"/></svg></button>
         <button class="shortcut" data-goto="worth"><svg><use href="#bag"/></svg>身家与库存明细<svg><use href="#arrow"/></svg></button>
-        <button class="shortcut" data-goto="rank"><svg><use href="#rank"/></svg>赚钱与升级方案<svg><use href="#arrow"/></svg></button>
+        <button class="shortcut" data-goto="rank"><svg><use href="#rank"/></svg>赚钱、升级与换装<svg><use href="#arrow"/></svg></button>
       </article>
       <article class="card pad" id="notifications">
         <div class="heading">
@@ -388,42 +388,78 @@
         <p class="hint" id="stockHint"></p>
       </article>
       <article class="card pad stack">
-        <div class="heading"><h2>物品明细</h2><button class="link" data-goto="sale" id="toBook">查看行情</button></div>
+        <div class="heading"><h2>库存分析</h2><button class="link" data-goto="sale" id="toBook">查看行情</button></div>
+        <div class="segmented" role="group" aria-label="库存分析方式">
+          <button data-stock-mode="detail" aria-pressed="true">物品明细</button>
+          <button data-stock-mode="bank" aria-pressed="false">仓库出售</button>
+        </div>
         <input id="stockSearch" type="search" aria-label="搜索库存" placeholder="搜索物品、品级或存放处" maxlength="60">
+        <div id="bankSummary" class="stack small-gap" hidden>
+          <div class="heading"><strong class="gold" id="bankNet"></strong><button class="link" id="bankVerify" hidden>核对一档量</button></div>
+          <p class="hint" id="bankHint"></p>
+        </div>
         <div id="stockRows"></div>
         <button class="dashed" id="stockMore" hidden>显示更多</button>
       </article>
     </section>
     <section role="tabpanel" id="rankPane" aria-labelledby="tab-rank" hidden>
       <article class="card pad source stack">
-        <div class="heading"><h2>收益对比</h2><small id="rankCount"></small></div>
+        <div class="heading"><h2 id="rankTitle">收益对比</h2><small id="rankCount"></small></div>
         <div class="segmented" role="group" aria-label="比较指标">
           <button data-rank-mode="profit" aria-pressed="true">最赚钱</button>
           <button data-rank-mode="upgrade" aria-pressed="false">经验多</button>
+          <button data-rank-mode="gear" aria-pressed="false">换装</button>
         </div>
-        <div class="segmented" id="experienceModes" role="group" aria-label="经验排名方式" hidden>
-          <button data-xp-mode="balanced" aria-pressed="true">综合成本</button>
-          <button data-xp-mode="speed" aria-pressed="false">只看经验</button>
+        <div id="gearFilters" class="stack small-gap" hidden>
+          <div class="fields">
+            <label>部位或工具<select id="gearSlot"></select></label>
+            <label>目标强化<select id="gearTarget"></select></label>
+            <label>看哪项提升<select id="gearMetric"></select></label>
+            <label>排序方式<select id="gearOrder"></select></label>
+            <label>筛选范围<select id="gearScope"><option value="better">可穿且提升</option><option value="all">全部对照</option></select></label>
+            <label>预算（银）<input id="gearBudget" type="text" inputmode="numeric" data-type="count" maxlength="20" placeholder="不限"></label>
+            <label id="gearWorkField" hidden>用来做什么<select id="gearWork"></select></label>
+            <label id="gearSaleField" hidden>产物卖给谁<select id="gearSale"><option value="merchant">商人回收</option><option value="bid">右一即卖</option><option value="ask">左一挂售</option></select></label>
+          </div>
+          <div class="gear-search">
+            <input type="search" id="gearSearch" aria-label="筛选装备或品级" placeholder="搜索装备、品级" maxlength="50">
+            <button class="link" id="gearWallet">按余额</button>
+          </div>
+          <p id="gearCurrent" class="hint"></p>
+          <div class="heading"><small id="gearStatus"></small><button id="gearVerify" class="link" hidden>核对一档量</button></div>
+          <details class="gear-guide">
+            <summary>怎么看换装、强化和回本？</summary>
+            <p class="hint">↑ 为已计属性提升，⇄ 有取舍或换流派，锁为等级不足。默认只排同系可用项目；「全部对照」可查看其他流派和未解锁装备。性价比按所选属性每千银的提升计算。</p>
+            <p class="hint">现有规格取普通、库存、在穿下一强及市场卖单。按左一买成品或买料，已有底装不折价，普料自制只估普通品，不计工时、随机品级或旧装残值。左一不足不进推荐，待核仅供参考。</p>
+            <p class="hint">强化按无保护、失败归零估算平均花费，含普通料和银币，不是保底。理论普攻 DPS 计攻速、副手和混穿，不计命中率、敌防、弹药、技能、护符和特殊触发。</p>
+            <p class="hint">选工具后再选日常工作和卖法。回本时间 = 换装花费 ÷ 每小时多赚的银币。按完整批次计算，适用时计每次额外获得 1 件的概率，假定行情和增益不变。</p>
+          </details>
         </div>
-        <div class="fields">
-          <label>对比范围<select id="rankScope"><option value="eligible">等级可做</option><option value="ready">现料够做</option><option value="picks">我的自选</option></select></label>
-          <label>技能<select id="rankSkill"></select></label>
-          <label>产物卖给谁<select id="sellSide"><option value="bid">右一 · 即卖</option><option value="ask">左一 · 挂售</option><option value="merchant">商人回收</option></select></label>
-          <label>排名成本<select id="rankBasis"><option value="direct">左一直购</option><option value="scratch">从零制作</option></select></label>
-          <label id="levelGoal" hidden>升到几级<input id="targetLevel" data-type="count" data-positive inputmode="numeric" placeholder="默认下一级"></label>
-          <label id="xpGoal" hidden>还需经验<input id="targetXP" data-type="decimal" data-positive inputmode="decimal" placeholder="如 1000"></label>
-          <label id="incomeField" hidden>赚银速度（银/分）<input id="rankIncome" data-type="money" data-positive inputmode="decimal"></label>
-        </div>
-        <p id="rankProgress" class="hint" hidden></p>
-        <p class="hint" id="rankHint"></p>
-        <div class="actions" id="rankLinks">
-          <button class="link" id="rankRecipes">去合成表选配方</button>
-          <button class="link" id="rankVerify" hidden>核对当前报价</button>
-          <button class="link" id="rankMarket">去市场读行情</button>
-        </div>
-        <div id="rankFallback" class="stack small-gap divided" hidden>
-          <button class="compact" id="captureOption"></button>
-          <button class="link" id="rankFillXP" hidden></button>
+        <div class="stack small-gap" id="workFilters">
+          <div class="segmented" id="experienceModes" role="group" aria-label="经验排名方式" hidden>
+            <button data-xp-mode="balanced" aria-pressed="true">综合成本</button>
+            <button data-xp-mode="speed" aria-pressed="false">只看经验</button>
+          </div>
+          <div class="fields">
+            <label>对比范围<select id="rankScope"><option value="eligible">等级可做</option><option value="ready">现料够做</option><option value="picks">我的自选</option></select></label>
+            <label>技能<select id="rankSkill"></select></label>
+            <label>产物卖给谁<select id="sellSide"><option value="bid">右一 · 即卖</option><option value="ask">左一 · 挂售</option><option value="merchant">商人回收</option></select></label>
+            <label>排名成本<select id="rankBasis"><option value="direct">左一直购</option><option value="scratch">从零制作</option></select></label>
+            <label id="levelGoal" hidden>升到几级<input id="targetLevel" data-type="count" data-positive inputmode="numeric" placeholder="默认下一级"></label>
+            <label id="xpGoal" hidden>还需经验<input id="targetXP" data-type="decimal" data-positive inputmode="decimal" placeholder="如 1000"></label>
+            <label id="incomeField" hidden>赚银速度（银/分）<input id="rankIncome" data-type="money" data-positive inputmode="decimal"></label>
+          </div>
+          <p id="rankProgress" class="hint" hidden></p>
+          <p class="hint" id="rankHint"></p>
+          <div class="actions" id="rankLinks">
+            <button class="link" id="rankRecipes">去合成表选配方</button>
+            <button class="link" id="rankVerify" hidden>核对当前报价</button>
+            <button class="link" id="rankMarket">去市场读行情</button>
+          </div>
+          <div id="rankFallback" class="stack small-gap divided" hidden>
+            <button class="compact" id="captureOption"></button>
+            <button class="link" id="rankFillXP" hidden></button>
+          </div>
         </div>
       </article>
       <details id="skillLeaders" class="card pad" hidden open>
@@ -432,7 +468,7 @@
       </details>
       <div class="stack" id="rankRows"></div>
       <button class="dashed" id="rankMore" hidden>显示更多</button>
-      <p class="hint">直购按左一买材料。从零制作按左一买基础原料，逐级制作半成品，经验只计目标技能，含同技能的前置制作。即卖量和商人总价按所选排名方案的产量计算。卖方税按同种产物成交总额的 3% 向下取整，商人免税。先看近 1 天，成交不足 10 件时扩至近 3 天。在售量达到同期成交量的一半提示偏多，达到全部提示饱和。</p>
+      <p class="hint" id="workNote">直购按左一买材料。从零制作按左一买基础原料，逐级制作半成品，经验只计目标技能，含同技能的前置制作。即卖量和商人总价按所选排名方案的产量计算。卖方税按同种产物成交总额的 3% 向下取整，商人免税。先看近 1 天，成交不足 10 件时扩至近 3 天。在售量达到同期成交量的一半提示偏多，达到全部提示饱和。</p>
     </section>
     <section role="tabpanel" id="adventurePane" aria-labelledby="tab-adventure" hidden>
       <div class="segmented" id="adventureNav" role="group" aria-label="冒险工具">
@@ -498,6 +534,8 @@
       <p><b>售价试算</b>　点「选物品试算」，切换左一或右一，也可以改售价。总成本可以按配方、买入价或手填计算。</p>
       <p><b>身家</b>　「角色直读」自动统计库存。「画面识别」需打开背包、未筛选的仓库和角色装备页，转移物品后请重新查看。</p>
       <p><b>对比</b>　「最赚钱」按每小时净收益排序。「经验多」可按每分钟实得经验排序，也可把补赚净亏损的时间计入总耗时。净收益为正表示盈利，为负表示亏损。</p>
+      <p><b>换装</b>　在「对比 → 换装」选部位或工具，点卡片展开买、做、强化的开销；选工具还能按工作算回本。身家页的「仓库出售」会先扣锁定和委托预留，再比较商人和右一到手。</p>
+      <p><b>唱片封面</b>　在自己的封面编辑页点模板栏「导入」，选图后预览 22×22 配色。点「填入封面」后可撤销，保存和刻录由你确认。</p>
       <button id="guideDemo">体验示例</button>
       <a href="https://cn.wildreachidle.com/legal/zh-Hans/rules.html" target="_blank" rel="noreferrer">查看官方游戏规则<svg><use href="#out"/></svg></a>
     </div>

@@ -1,10 +1,5 @@
 function createCombatReader(content, labels, resolve, enemies, areas) {
   const items = content.items;
-  const armor = {
-    "copper-helm": "melee", "copper-mail": "melee", "copper-boots": "melee",
-    "leather-cap": "ranged", "leather-armor": "ranged", "leather-boots": "ranged",
-    "mage-hat": "magic", "mage-robe": "magic", "cloth-shoes": "magic"
-  };
   const slots = [
     ["hpMeal", "料理", "hp", "over-time"], ["hpPotion", "疗伤药", "hp", "burst"],
     ["mpScroll", "魔力卷轴", "mp", "over-time"], ["mpElixir", "魔力药", "mp", "burst"]
@@ -103,7 +98,7 @@ function createCombatReader(content, labels, resolve, enemies, areas) {
       const adjust = (1 + grade / 100) * (1 + (meta.enhance ?? 0) * (rules.gearEnhanceStep ?? 0.02));
       hit += ((item.hit ?? 0) + (slot === "main" ? weapon?.hit ?? 0 : 0)) * adjust;
       if (["off", "head", "body", "feet", "ring"].includes(slot)) multiplier += item.traits?.[style + "-hit"] ?? 0;
-      if (["head", "body", "feet"].includes(slot) && armor[baseId(id)] && armor[baseId(id)] !== style) {
+      if (rules.armorStylePenalty !== false && gearStyles[baseId(id)] && gearStyles[baseId(id)] !== style) {
         mismatches.push(itemName(id));
       }
     }

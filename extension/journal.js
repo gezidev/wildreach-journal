@@ -4,6 +4,8 @@ import { PriceBook, itemTitle, expired, evaluateWorth, availableStock, makeBatch
 import { createWorkshop } from "./workshop.js";
 import { createAdventure } from "./adventure.js";
 import { buildAdviser } from "./strategy.js";
+import { bankSuggestions } from "./trading.js";
+import { createDepthProbe, rankPrices } from "./ranking.js";
 
 const sourceNames = { bag: "背包", bank: "仓库", gear: "装备", tools: "工具" };
 const siteNames = ["cn.wildreachidle.com", "wildreachidle.com"];
@@ -37,6 +39,43 @@ function stockRow(item, side, chooseSale) {
   return row;
 }
 
+function bankRow(item, chooseSale) {
+  const { advice, free, quote } = item;
+  const card = markItem(element("div", null, "stock-row bank-row"), item);
+  const amounts = ["仓库 " + fmt(item.total)];
+  if (item.locked) amounts.push("锁定 " + fmt(item.locked));
+  if (item.reserved) amounts.push("预留 " + fmt(item.reserved));
+  amounts.push("可卖 " + fmt(free));
+  const head = element("div", null, "heading");
+  const title = itemTitle(item);
+  head.append(free ? action(title, () => chooseSale(item, free)) : element("strong", title));
+  const total = advice?.net == null ? free ? "待核价" : "保留" :
+    (advice.estimated ? "约 " : "") + fmt(advice.net) + " 银";
+  head.append(element("strong", total, advice?.net != null ? "gold" : "muted"));
+  card.append(head, element("small", amounts.join(" · ")));
+  if (!advice) return card;
+  const plan = [];
+  if (advice.useBid) {
+    plan.push("右一 " + fmt(advice.count) + " 件，税后 " + fmt(advice.market));
+    if (advice.unsold) plan.push("剩 " + fmt(advice.unsold) + " 件保留");
+    else if (advice.count < free) plan.push("余下卖商人 " + fmt(advice.leftover));
+    if (advice.advantage > 0) plan.push("比全卖商人多 " + fmt(advice.advantage));
+  } else if (advice.vendor != null) plan.push(advice.pending || advice.unknown ? "商人可收 " + fmt(free) + " 件" : "全卖商人");
+  if (advice.pending) plan.push("右一量待核，暂不计");
+  else if (advice.unknown) plan.push("市场缺价");
+  else if (!item.tradable) plan.push("不可交易");
+  else if (!quote?.bid) plan.push("暂无收购");
+  const decision = element("p", plan.join(" · "), "bank-plan");
+  if (advice.useBid) decision.dataset.tone = "good";
+  card.append(decision);
+  const comparison = [advice.blocked ? "商人不收" : advice.vendor == null ? "商人价未知" :
+    "全卖商人 " + (quote.merchantEstimated ? "约 " : "") + fmt(advice.vendor)];
+  if (item.tradable && quote?.bid) comparison.push("右一 " + fmt(quote.bid.price) + " × " + (quote.bid.quantity == null ? "?" : fmt(quote.bid.quantity)));
+  if (advice.listing != null) comparison.push("若左一全成交 " + fmt(advice.listing));
+  card.append(element("small", comparison.join(" · ")));
+  return card;
+}
+
 function mergeInventory(stock, inventory, now) {
   const visible = Object.keys(inventory.sources);
   let changed = stock.visible.join() !== visible.join() || stock.filtered !== inventory.filtered;
@@ -68,6 +107,10 @@ export function createJournal({ showPane, applyQuote, transferOption, updatePric
   let stock = freshStock();
   let demoBackup;
   let worthSide = "bid";
+  let stockMode = "detail";
+  const bankDetails = new Map();
+  const bankProbe = createDepthProbe(bankDetails, () => !demoBackup && stockMode === "bank" && !byId("worthPane").hidden,
+    () => displayWorth(false));
   let owned = availableStock(stock);
   let adviser = buildAdviser(null, stock, owned);
   let bookLimit = stepSize;
@@ -139,7 +182,26 @@ export function createJournal({ showPane, applyQuote, transferOption, updatePric
     paintRows("book", rows, bookLimit, priceRow, search ? "没有匹配的商品" : empty);
   }
 
-  function displayWorth() {
+  function displayBank(search, automatic) {
+    const prices = rankPrices(state.book, bankDetails);
+    const rows = bankSuggestions(stock, adviser, live.library, prices)
+      .filter(item => (itemTitle(item) + "仓库").toLowerCase().includes(search));
+    const net = rows.reduce((sum, row) => sum + (row.advice?.net ?? 0), 0);
+    const pending = rows.filter(row => row.advice?.pending);
+    const unsold = rows.filter(row => row.advice?.unsold > 0).length;
+    const warning = !demoBackup && stock.sources.bank && (!stock.sources.bank.direct || !stock.visible.includes("bank"))
+      ? "快照可能未反映最新锁定或委托。" : "";
+    const pendingOnly = rows.some(row => row.free) && !rows.some(row => row.advice?.net != null);
+    put("bankNet", pendingOnly ? "到手金额待核" : (search ? "匹配项" : "已知") + "到手约 " + fmt(net) + " 银");
+    put("bankHint", warning + "只算仓库，扣锁定和已接委托预留。按右一已知量扣税 3%，剩余与商人整批回收比较；挂售不计入。" +
+      (pending.length ? pending.length + " 种收量待核。" : "") + (unsold ? unsold + " 种有余货。" : "") + "点物品名试算。");
+    const checks = !demoBackup && live.sync?.auto ? rows.slice(0, stockLimit).filter(row => row.advice?.pending) : [];
+    bankProbe.offer(byId("bankVerify"), checks, automatic);
+    paintRows("stock", rows, stockLimit, item => bankRow(item, chooseSale), search ? "没有匹配的仓库物品" :
+      stock.sources.bank ? "仓库暂无物品。" : "尚未读取仓库。进入角色后会自动同步。");
+  }
+
+  function displayWorth(automatic = true) {
     pressGroup("worth-side", worthSide);
     const result = evaluateWorth(stock, state.book, worthSide);
     const count = Object.keys(stock.sources).length;
@@ -187,6 +249,10 @@ export function createJournal({ showPane, applyQuote, transferOption, updatePric
     put("stockHint", (stock.owner ? stock.owner + " · " : "") + help + "库存只留在本页。", stock.filtered ? "warn" : "");
     byId("clearInventory").disabled = !count && stock.silver == null;
     const search = byId("stockSearch").value.trim().toLowerCase();
+    pressGroup("stock-mode", stockMode);
+    byId("bankSummary").hidden = stockMode !== "bank";
+    if (stockMode === "bank") return displayBank(search, automatic);
+    bankProbe.stop();
     const rows = result.rows.filter(item => {
       const locations = Object.keys(item.locations).map(key => sourceNames[key]).join("");
       return (itemTitle(item) + locations).toLowerCase().includes(search);
@@ -197,6 +263,7 @@ export function createJournal({ showPane, applyQuote, transferOption, updatePric
   function show() {
     if (!byId("salePane").hidden) displayBook();
     if (!byId("worthPane").hidden) displayWorth();
+    else bankProbe.stop();
     workshop.show();
     adventure.show();
   }
@@ -206,6 +273,7 @@ export function createJournal({ showPane, applyQuote, transferOption, updatePric
     const minute = Math.floor(now / 60000);
     let pricesChanged = lastMinute !== minute;
     const formulas = status.library?.options !== live.library?.options;
+    const gearChanged = status.gear !== live.gear || status.work?.code !== live.work?.code;
     const progress = status.library?.skills !== live.library?.skills;
     const socialChanged = status.adventure?.socialKey !== live.adventure?.socialKey ||
       status.adventure?.people !== live.adventure?.people;
@@ -214,6 +282,8 @@ export function createJournal({ showPane, applyQuote, transferOption, updatePric
     lastMinute = minute;
     if (!demoBackup && status.site !== site && records.has(status.site)) {
       site = status.site;
+      bankProbe.stop();
+      bankDetails.clear();
       state = records.get(site);
       lastCatalog = null;
       stock = freshStock();
@@ -223,6 +293,8 @@ export function createJournal({ showPane, applyQuote, transferOption, updatePric
     if ((status.page && page !== status.page) || (status.connection === "login" && live.connection !== "login") ||
         (status.inventory?.owner && stock.owner && status.inventory.owner !== stock.owner)) {
       state.recent = [];
+      bankProbe.stop();
+      bankDetails.clear();
       workshop.reset();
       adventure.reset();
       stock = freshStock();
@@ -249,19 +321,21 @@ export function createJournal({ showPane, applyQuote, transferOption, updatePric
     if (stockChanged) owned = availableStock(stock);
     if (stockChanged || socialChanged || formulas) adviser = buildAdviser(live.adventure, stock, owned);
     if (pricesChanged && !byId("salePane").hidden) displayBook();
-    if ((pricesChanged || stockChanged || formulas) && !byId("worthPane").hidden) displayWorth();
+    if ((pricesChanged || stockChanged || formulas || socialChanged) && !byId("worthPane").hidden) displayWorth(pricesChanged || formulas);
     const changes = { pricesChanged, stockChanged: stockChanged || socialChanged, formulas, progress, socialChanged, routeChanged };
-    workshop.observe(pricesChanged, changes.stockChanged, formulas, progress);
+    workshop.observe(pricesChanged, changes.stockChanged, formulas, progress, gearChanged);
     adventure.observe(changes);
-    if (!demoBackup) platform.renderInline?.(status, state.book, stock, pricesChanged || changes.stockChanged || formulas, pricesChanged, adviser.hints);
+    if (!demoBackup) platform.renderInline?.(status, state.book, stock, pricesChanged || changes.stockChanged || formulas || gearChanged, pricesChanged, adviser);
     return changes;
   }
 
   function demo(status) {
+    bankProbe.stop();
+    bankDetails.clear();
     const fields = ["stockSearch", "bookSearch"];
     const values = status ? { stockSearch: "", bookSearch: "" } : demoBackup.values;
     if (!status) {
-      ({ state, stock, live, owned, adviser, worthSide, bookLimit, stockLimit } = demoBackup);
+      ({ state, stock, live, owned, adviser, worthSide, stockMode, bookLimit, stockLimit } = demoBackup);
       demoBackup = null;
       workshop.preview(false);
       adventure.reset();
@@ -269,10 +343,11 @@ export function createJournal({ showPane, applyQuote, transferOption, updatePric
     } else {
       workshop.preview(true);
       demoBackup = {
-        state, stock, live, owned, adviser, worthSide, bookLimit, stockLimit,
+        state, stock, live, owned, adviser, worthSide, stockMode, bookLimit, stockLimit,
         values: Object.fromEntries(fields.map(id => [id, byId(id).value]))
       };
       worthSide = "bid";
+      stockMode = "detail";
       bookLimit = stockLimit = stepSize;
       stock = freshStock();
       state = { book: new PriceBook(), options: [], stars: [], recent: [] };
@@ -324,12 +399,14 @@ export function createJournal({ showPane, applyQuote, transferOption, updatePric
   }
 
   function refreshBook() {
+    bankProbe.stop();
+    bankDetails.clear();
     save("prices");
     updatePrices({ pricesChanged: true });
     displayBook();
     workshop.observe(true);
     adventure.observe({ pricesChanged: true });
-    if (!demoBackup) platform.renderInline?.(live, state.book, stock, true, true, adviser.hints);
+    if (!demoBackup) platform.renderInline?.(live, state.book, stock, true, true, adviser);
   }
 
   async function importPrices(event) {
@@ -371,9 +448,15 @@ export function createJournal({ showPane, applyQuote, transferOption, updatePric
       worthSide = button.dataset.worthSide;
       displayWorth();
     });
+    for (const button of all("[data-stock-mode]")) button.addEventListener("click", () => {
+      bankProbe.stop();
+      stockMode = button.dataset.stockMode;
+      stockLimit = stepSize;
+      displayWorth();
+    });
     byId("bookSearch").addEventListener("input", () => { bookLimit = stepSize; displayBook(); });
     byId("bookMore").addEventListener("click", () => { bookLimit += stepSize; displayBook(); });
-    byId("stockSearch").addEventListener("input", () => { stockLimit = stepSize; displayWorth(); });
+    byId("stockSearch").addEventListener("input", () => { bankProbe.stop(); stockLimit = stepSize; displayWorth(); });
     byId("stockMore").addEventListener("click", () => { stockLimit += stepSize; displayWorth(); });
     byId("toBook").addEventListener("click", () => marketPage("book"));
     byId("importPrices").addEventListener("click", () => byId("priceFile").click());
@@ -392,7 +475,7 @@ export function createJournal({ showPane, applyQuote, transferOption, updatePric
       displayWorth();
       workshop.observe(false, true);
       adventure.observe({ stockChanged: true });
-      if (!demoBackup) platform.renderInline?.(live, state.book, stock, true, false, adviser.hints);
+      if (!demoBackup) platform.renderInline?.(live, state.book, stock, true, false, adviser);
     }));
     byId("cancelClear").addEventListener("click", () => byId("clearDialog").close());
     byId("confirmClear").addEventListener("click", () => {

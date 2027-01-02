@@ -358,6 +358,41 @@ select { cursor: pointer; padding-right: 4px; }
 .rank-card .actions > :first-child { margin-right: auto; }
 #rankLinks { justify-content: space-between; flex-wrap: wrap; }
 #rankLinks > button { flex: none; margin: 0; padding: 0; }
+#gearFilters .fields { gap: 8px; }
+#gearFilters label, .gear-card, .gear-route, .bank-row, .gear-details, .gear-guide { min-width: 0; overflow-wrap: anywhere; }
+.gear-search { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.gear-search .link, #gearVerify, #bankVerify { margin: 0; }
+#gearFilters :is(input, select, button), #bankVerify, .segmented [data-stock-mode], .segmented [data-rank-mode],
+.gear-details summary, .gear-guide summary, #stockRows .bank-row .link { min-height: 44px; }
+.gear-guide, .gear-details { border-top: 1px solid var(--line); }
+.gear-details summary, .gear-guide summary { padding: 11px 0 8px; touch-action: manipulation; }
+.gear-guide p + p { margin-top: 6px; }
+#gearCurrent { color: var(--ink); }
+#gearStatus, .gear-card small, #stockRows .bank-row small { font-size: 12px; line-height: 1.6; }
+#gearFilters .heading, .gear-card .heading, .gear-card .line, #bankSummary .heading, .bank-row .heading { gap: 4px 10px; flex-wrap: wrap; }
+.gear-card .heading small { font-variant-numeric: tabular-nums; }
+.gear-card .line > strong, .bank-row .heading > strong:last-child { margin-left: auto; }
+.gear-card .line > span { color: var(--ink); }
+.gear-card .line, .bank-row .heading, .gear-return { font-variant-numeric: tabular-nums; }
+.gear-return, .gear-route { padding: 9px 10px; background: var(--field); display: grid; gap: 4px; }
+.gear-return { border-top: 1px solid var(--line); font-size: 13px; }
+.gear-route small.warn { color: var(--red); }
+.gear-route.selected { border-left-color: var(--mint); }
+.gear-details:not([open]) { margin-bottom: -8px; }
+.bank-plan { margin-block: 5px 2px; line-height: 1.6; }
+#stockRows .bank-row .link { margin: 0; padding: 0; white-space: normal; flex: 0 1 auto; }
+@container pages (max-width: 390px) {
+  #gearFilters .fields { gap: 6px 8px; }
+  #gearFilters :is(input, select) { padding-inline: 6px; text-overflow: ellipsis; }
+  #gearFilters :is(label, .hint), .gear-card .hint { font-size: 12px; }
+  .gear-card .rank-score { font-size: 16px; }
+}
+@container pages (max-width: 285px) {
+  #gearFilters .fields, .gear-search { grid-template-columns: minmax(0, 1fr); }
+}
+@media (pointer: coarse) {
+  #gearFilters :is(input, select), #stockSearch { font-size: 16px; }
+}
 .leader { grid-template-columns: minmax(3em, auto) minmax(0, 1fr) auto; gap: 10px; font-size: 13px; }
 .leader b { color: var(--muted); }
 .leader strong { text-align: right; }

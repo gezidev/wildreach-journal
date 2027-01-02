@@ -6,6 +6,24 @@ function gameChildren(node) {
   return Array.isArray(children) ? children : [children];
 }
 
+function gameMarketNavigation(root) {
+  try {
+    const board = gameChildren(root).flatMap(child => child?.props?.children ?? [])
+      .find(child => typeof child?.props?.onMarket === "function" && "marketFocus" in child.props)?.props;
+    const items = board?.rt?.ctx?.content?.items;
+    if (!items || !board.rt.market || navigator.onLine === false || board.rt.state()?.perks?.ironman) return;
+    return {
+      supports(id) {
+        const item = id && id !== "silver" && Object.hasOwn(items, id) && items[id];
+        return Boolean(item && !item.bound && !item.noTrade && !item.shopOf);
+      },
+      open: id => board.onMarket(id, 0)
+    };
+  } catch {
+    return;
+  }
+}
+
 function dictionaryAsset() {
   const base = location.origin + "/assets/";
   const allowed = url => url.startsWith(base) && /^zh-Hans-[\w-]+\.js$/.test(url.slice(base.length));
@@ -172,6 +190,7 @@ function createGameData() {
   let player;
   let libraryContent;
   let readWork;
+  let readGear;
   let readAdventure;
   let generation = 0;
   let catalog;
@@ -201,7 +220,7 @@ function createGameData() {
     recipeBooks.clear();
     histories.clear();
     player = runtime;
-    libraryContent = readWork = readAdventure = null;
+    libraryContent = readWork = readGear = readAdventure = null;
     generation++;
     catalog = pending = null;
     seen = new WeakMap();
@@ -303,7 +322,7 @@ function createGameData() {
             if (!document.hidden && connection === "ready" && navigator.onLine !== false) mode = readMarket(page, resolve, manual, now);
             const rules = runtime.ctx.rules ?? content.rules ?? {};
             if (libraryContent !== content) {
-              readWork = readAdventure = null;
+              readWork = readGear = readAdventure = null;
               libraryContent = content;
             }
             try {
@@ -314,6 +333,12 @@ function createGameData() {
               if (code) result.work = result.library.options.find(option => option.code === code);
             } catch {
               result.library = null;
+            }
+            try {
+              readGear ??= createEquipmentReader(content, labels);
+              result.gear = readGear(state, rules, result.library);
+            } catch {
+              result.gear = null;
             }
             try {
               readAdventure ??= createAdventureReader(content, labels, resolve);
@@ -356,7 +381,7 @@ function createGameData() {
           if (!Number.isSafeInteger(row?.price) || row.price <= 0 || !Number.isSafeInteger(row.qty) || row.qty <= 0) continue;
           if (!best || (side === "ask" ? row.price < best.price : row.price > best.price)) {
             best = { price: row.price, quantity: row.qty };
-          }
+          } else if (row.price === best.price) best.quantity += row.qty;
         }
         return best;
       }
