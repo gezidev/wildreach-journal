@@ -133,7 +133,34 @@ function gameCatalog(listings, resolve, updated, origin) {
   return { rows, updated, origin, priced, skipped: listings.length - rows.length };
 }
 
+// 与游戏“近期成交价”一致，按成交件数取中位价。
+function recentTradePrice(trades) {
+  if (!Array.isArray(trades)) return;
+  const rows = trades.filter(t => Number.isSafeInteger(t?.qty) && t.qty > 0 && Number.isSafeInteger(t.price) && t.price > 0);
+  let remaining = rows.reduce((sum, row) => sum + row.qty, 0) / 2;
+  for (const row of rows.sort((a, b) => a.price - b.price)) {
+    remaining -= row.qty;
+    if (remaining <= 0) return row.price;
+  }
+}
+
+function tradeWindow(history, days, now) {
+  if (history?.range !== (days === 1 ? "1d" : "7d") || !Array.isArray(history.points)) return;
+  let volume = 0;
+  let turnover = 0;
+  for (const point of history.points) {
+    if (!Number.isFinite(point?.at)) return;
+    if (point.at < now - days * 86400000 || point.at > now) continue;
+    if (!Number.isSafeInteger(point.qty) || point.qty < 0 || (point.qty && !(point.avg > 0))) return;
+    volume += point.qty;
+    if (point.qty) turnover += point.qty * point.avg;
+  }
+  return { days, volume, average: volume ? turnover / volume : null };
+}
+
 function createGameData() {
+  const recipeBooks = new Map();
+  const histories = new Map();
   const autoKey = "marketAuto:" + location.hostname;
   const timeKey = "marketRead:" + location.hostname;
   const interval = 300000;
@@ -171,6 +198,8 @@ function createGameData() {
 
   function select(runtime) {
     if (player === runtime) return;
+    recipeBooks.clear();
+    histories.clear();
     player = runtime;
     libraryContent = readWork = readAdventure = null;
     generation++;
@@ -309,8 +338,65 @@ function createGameData() {
     return result;
   }
 
+  // 目录里的 qty 是总挂单量，材料的卖一和产物的买一共用同一份盘口。
+  function recipeBook(id, rarity, enhance) {
+    if (!auto || !id || document.hidden || !navigator.onLine || typeof player?.market?.book !== "function") return;
+    const key = [id, rarity, enhance].join("#");
+    const cached = recipeBooks.get(key);
+    const now = Date.now();
+    if (cached && now - cached.time < cooldown) return cached.result;
+    const current = player;
+    const result = Promise.resolve().then(() => current.market.book(id, rarity, enhance)).then(book => {
+      if (current !== player || book?.item !== id || book.rarity !== rarity || (book.enhance ?? 0) !== enhance) return;
+      function bestOrder(rows, side) {
+        if (!Array.isArray(rows)) return;
+        if (!rows.length) return null;
+        let best;
+        for (const row of rows) {
+          if (!Number.isSafeInteger(row?.price) || row.price <= 0 || !Number.isSafeInteger(row.qty) || row.qty <= 0) continue;
+          if (!best || (side === "ask" ? row.price < best.price : row.price > best.price)) {
+            best = { price: row.price, quantity: row.qty };
+          }
+        }
+        return best;
+      }
+      const asks = book.totals?.asks;
+      const bids = book.totals?.bids;
+      return {
+        ask: bestOrder(book.asks, "ask"), bid: bestOrder(book.bids, "bid"), updated: now,
+        asks: Number.isSafeInteger(asks) && asks >= 0 ? asks : null,
+        bids: Number.isSafeInteger(bids) && bids >= 0 ? bids : null, recent: recentTradePrice(book.trades)
+      };
+    }).catch(() => undefined);
+    recipeBooks.set(key, { time: now, result });
+    return result;
+  }
+
+  function rankHistory(id, rarity, enhance) {
+    if (!auto || !id || document.hidden || !navigator.onLine || typeof player?.market?.history !== "function") return;
+    const key = [id, rarity, enhance].join("#");
+    const cached = histories.get(key);
+    const now = Date.now();
+    if (cached && now - cached.time < interval) return cached.result;
+    const current = player;
+    const result = Promise.resolve().then(async () => {
+      const day = tradeWindow(await current.market.history(id, rarity, "1d", enhance), 1, now);
+      if (current !== player) return;
+      if (day?.volume >= 10 || !auto || document.hidden || !navigator.onLine) return day;
+      // 游戏只有日线和周线，周线只取最近 72 小时内的分桶，不能把今天再加一次。
+      try {
+        const three = tradeWindow(await current.market.history(id, rarity, "7d", enhance), 3, now);
+        if (current === player) return three && three.volume >= (day?.volume ?? 0) ? three : day;
+      } catch {
+        if (current === player) return day;
+      }
+    }).catch(() => undefined);
+    histories.set(key, { time: now, result });
+    return result;
+  }
+
   return {
-    read,
+    read, recipeBook, rankHistory,
     setAuto(enabled) {
       GM_setValue(autoKey, enabled);
       updateAuto(enabled);

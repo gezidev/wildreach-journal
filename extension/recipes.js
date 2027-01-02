@@ -2,6 +2,21 @@ import { byId, all, fmt, signed, tone, put, element, action, markItem, pressGrou
 import { itemTitle, itemKey, stockTurns } from "./economy.js";
 import { estimateSale } from "./calculations.js";
 import { dropChance, goalVerbs } from "./strategy.js";
+import { platform } from "./platform.js";
+
+function warehouseCount(bank, item) {
+  if (!bank) return "未读取";
+  const key = itemKey({ ...item, rarity: item.rarity || "rarity-0" });
+  return bank.items.reduce((total, row) => itemKey(row) === key ? total + row.quantity : total, 0);
+}
+
+function recipePrice(side, order) {
+  const label = side === "ask" ? "左一" : "右一";
+  if (!order) return label + (order === null ? "无单" : "未读取");
+  const qty = order.quantity;
+  const depth = qty >= 1000 ? Number((qty / 1000).toFixed(1)) + "k" : qty ?? "?";
+  return label + fmt(order.price) + "*" + depth;
+}
 
 const atlasSymbols = [
   [/技能书|卷轴|纸|图纸|典/, "M3 5q5-2 9 1 4-3 9-1v14q-5-2-9 1-4-3-9-1Zm9 1v14M6 9h3m6 0h3M6 12h3m6 0h3", "lilac"],
@@ -119,21 +134,31 @@ export function createRecipeAtlas({ data, saveStars, openRecipes, chooseBatch, c
   }
 
   function tile(item, options = {}) {
-    const { state, live, adviser } = data();
+    const { state, live, adviser, stock } = data();
     const button = markItem(action(null, () => select(item, options.mode, options.grid), "item-tile"), item);
     const symbol = emblem(item, live.library);
     if (options.need) {
       const free = adviser.available(item);
       const short = free == null ? null : Math.max(0, options.need - free);
       button.dataset.supply = short == null ? "unknown" : short ? "missing" : "ready";
-      button.title = "需 " + options.need + " · 可用 " + fmt(free) + " · 左一 " + fmt(state.book.lookup(item)?.ask?.price);
+      button.title = "需 " + options.need + " · 可用 " + fmt(free) + (short ? " · 缺 " + fmt(short) : "");
       symbol.append(element("b", "×" + fmt(options.need)));
     } else if (options.output) symbol.append(element("b", "×" + fmt(options.output)));
     const label = item.rarity && item.rarity !== "rarity-0" ? itemTitle(item) : item.name;
     button.append(symbol, element("span", label, "tile-title"));
-    if (options.need) {
-      const free = adviser.available(item);
-      button.append(element("small", free == null ? "库存未知" : free < options.need ? "缺 " + fmt(options.need - free) : "已齐"));
+    if (!options.grid) {
+      const side = options.need ? "ask" : "bid";
+      const quote = state.book.lookup(item);
+      const count = warehouseCount(stock.sources.bank, item);
+      const note = element("small");
+      const price = element("span", recipePrice(side, quote?.[side]));
+      note.append(element("span", "仓库" + count), element("span", "，", "separator"), price);
+      button.append(note);
+      if (!backup && (!quote?.[side]?.quantity || Date.now() - quote.updated >= 60000)) {
+        platform.recipeBook?.(item)?.then(book => {
+          if (note.isConnected && book?.[side] !== undefined) price.textContent = recipePrice(side, book[side]);
+        });
+      }
     }
     if (options.grid) {
       const option = options.option;
@@ -239,13 +264,16 @@ export function createRecipeAtlas({ data, saveStars, openRecipes, chooseBatch, c
   }
 
   function priceLine(item, context) {
-    const { state, adviser } = context;
+    const { state, adviser, stock } = context;
     const quote = state.book.lookup(item);
     const line = element("div", null, "atlas-prices");
-    const pairs = [["左一 · 买入", quote?.ask?.price], ["右一 · 卖出", quote?.bid?.price], ["可用库存", adviser.available(item)]];
+    const vendor = quote?.merchantBlocked ? "不收" : (quote?.merchantEstimated ? "约" : "") + fmt(quote?.merchant);
+    const available = adviser.available(item) ?? (stock.sources.bag && stock.sources.bank ? 0 : null);
+    const pairs = [["左一 · 买入", fmt(quote?.ask?.price)], ["右一 · 卖出", fmt(quote?.bid?.price)],
+      ["商人售价", vendor], ["可用库存", available == null ? "未读取" : fmt(available)]];
     for (const [label, amount] of pairs) {
       const block = element("div");
-      block.append(element("small", label), element("strong", fmt(amount)));
+      block.append(element("small", label), element("strong", amount));
       line.append(block);
     }
     return line;
@@ -372,14 +400,23 @@ export function createRecipeAtlas({ data, saveStars, openRecipes, chooseBatch, c
     const heading = markItem(element("div", null, "heading"), item);
     const name = element("h2", item.rarity !== "rarity-0" || item.enhance ? itemTitle(item) : item.name);
     name.prepend(emblem(item, live.library));
-    heading.append(name, action("售价试算", () => chooseSale(item), "link"));
+    const buttons = element("div", null, "atlas-actions");
+    buttons.append(action("售价试算", () => chooseSale(item)));
+    if (platform.openMarket && !backup) {
+      const jump = action("跳转市场", async () => {
+        jump.disabled = true;
+        try { await platform.openMarket(item); } finally { jump.disabled = false; }
+      });
+      buttons.append(jump);
+    }
+    heading.append(name, buttons);
     hero.append(heading, priceLine(item, context));
     const held = adviser.held(item);
     const quote = state.book.lookup(item);
-    const vendor = quote?.merchantBlocked ? "商人不收" : "商人" + (quote?.merchantEstimated ? "约 " : " ") + fmt(quote?.merchant);
     const demand = adviser.demands.get(item.name);
-    hero.append(element("small", [vendor, quote?.source === "list" ? "市场为列表参考" : "",
-      demand ? "交付共需 " + demand + " · 本档已留 " + held : ""].filter(Boolean).join(" · ")));
+    const note = [quote?.source === "list" ? "市场为列表参考" : "",
+      demand ? "交付共需 " + demand + " · 本档已留 " + held : ""].filter(Boolean).join(" · ");
+    if (note) hero.append(element("small", note));
     const tabs = element("div", null, "segmented atlas-modes");
     const sourcesButton = action("R　配方与来源", () => select(item, "source"), "");
     const usesButton = action("U　用途 " + uses.length, () => select(item, "uses"), "");

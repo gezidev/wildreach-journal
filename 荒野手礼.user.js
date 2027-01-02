@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         荒野手札
 // @namespace    urn:wildreach-journal
-// @version      1.5.3
+// @version      1.6.0
 // @description  荒野放置增强：R 查来源、U 查用途、行情试算、身家与升级排行、送礼与顺路委托、出战检查、刷书比价。适配手机。
 // @match        https://cn.wildreachidle.com/*
 // @match        https://wildreachidle.com/*
@@ -592,7 +592,8 @@ function createWorkLibrary(content, labels, resolve) {
       factors.set(id, { skill, level: known ? level : null, tool, other, experience });
     }
     const quantities = rules.recipeOutputQty !== false;
-    const modern = !(rules.econStep < 2);
+    // 未提供经济阶段的区服直接给出商人基价，不能再打一次折。
+    const modern = rules.econStep >= 2;
     const cap = rules.levelBonusCapLevel ?? 100;
     const additive = rules.speedFormula === "additive";
     const key = JSON.stringify([[...factors.values()], quantities, modern, cap, additive, stacked,
@@ -1133,7 +1134,34 @@ function gameCatalog(listings, resolve, updated, origin) {
   return { rows, updated, origin, priced, skipped: listings.length - rows.length };
 }
 
+// 与游戏“近期成交价”一致，按成交件数取中位价。
+function recentTradePrice(trades) {
+  if (!Array.isArray(trades)) return;
+  const rows = trades.filter(t => Number.isSafeInteger(t?.qty) && t.qty > 0 && Number.isSafeInteger(t.price) && t.price > 0);
+  let remaining = rows.reduce((sum, row) => sum + row.qty, 0) / 2;
+  for (const row of rows.sort((a, b) => a.price - b.price)) {
+    remaining -= row.qty;
+    if (remaining <= 0) return row.price;
+  }
+}
+
+function tradeWindow(history, days, now) {
+  if (history?.range !== (days === 1 ? "1d" : "7d") || !Array.isArray(history.points)) return;
+  let volume = 0;
+  let turnover = 0;
+  for (const point of history.points) {
+    if (!Number.isFinite(point?.at)) return;
+    if (point.at < now - days * 86400000 || point.at > now) continue;
+    if (!Number.isSafeInteger(point.qty) || point.qty < 0 || (point.qty && !(point.avg > 0))) return;
+    volume += point.qty;
+    if (point.qty) turnover += point.qty * point.avg;
+  }
+  return { days, volume, average: volume ? turnover / volume : null };
+}
+
 function createGameData() {
+  const recipeBooks = new Map();
+  const histories = new Map();
   const autoKey = "marketAuto:" + location.hostname;
   const timeKey = "marketRead:" + location.hostname;
   const interval = 300000;
@@ -1171,6 +1199,8 @@ function createGameData() {
 
   function select(runtime) {
     if (player === runtime) return;
+    recipeBooks.clear();
+    histories.clear();
     player = runtime;
     libraryContent = readWork = readAdventure = null;
     generation++;
@@ -1309,8 +1339,65 @@ function createGameData() {
     return result;
   }
 
+  // 目录里的 qty 是总挂单量，材料的卖一和产物的买一共用同一份盘口。
+  function recipeBook(id, rarity, enhance) {
+    if (!auto || !id || document.hidden || !navigator.onLine || typeof player?.market?.book !== "function") return;
+    const key = [id, rarity, enhance].join("#");
+    const cached = recipeBooks.get(key);
+    const now = Date.now();
+    if (cached && now - cached.time < cooldown) return cached.result;
+    const current = player;
+    const result = Promise.resolve().then(() => current.market.book(id, rarity, enhance)).then(book => {
+      if (current !== player || book?.item !== id || book.rarity !== rarity || (book.enhance ?? 0) !== enhance) return;
+      function bestOrder(rows, side) {
+        if (!Array.isArray(rows)) return;
+        if (!rows.length) return null;
+        let best;
+        for (const row of rows) {
+          if (!Number.isSafeInteger(row?.price) || row.price <= 0 || !Number.isSafeInteger(row.qty) || row.qty <= 0) continue;
+          if (!best || (side === "ask" ? row.price < best.price : row.price > best.price)) {
+            best = { price: row.price, quantity: row.qty };
+          }
+        }
+        return best;
+      }
+      const asks = book.totals?.asks;
+      const bids = book.totals?.bids;
+      return {
+        ask: bestOrder(book.asks, "ask"), bid: bestOrder(book.bids, "bid"), updated: now,
+        asks: Number.isSafeInteger(asks) && asks >= 0 ? asks : null,
+        bids: Number.isSafeInteger(bids) && bids >= 0 ? bids : null, recent: recentTradePrice(book.trades)
+      };
+    }).catch(() => undefined);
+    recipeBooks.set(key, { time: now, result });
+    return result;
+  }
+
+  function rankHistory(id, rarity, enhance) {
+    if (!auto || !id || document.hidden || !navigator.onLine || typeof player?.market?.history !== "function") return;
+    const key = [id, rarity, enhance].join("#");
+    const cached = histories.get(key);
+    const now = Date.now();
+    if (cached && now - cached.time < interval) return cached.result;
+    const current = player;
+    const result = Promise.resolve().then(async () => {
+      const day = tradeWindow(await current.market.history(id, rarity, "1d", enhance), 1, now);
+      if (current !== player) return;
+      if (day?.volume >= 10 || !auto || document.hidden || !navigator.onLine) return day;
+      // 游戏只有日线和周线，周线只取最近 72 小时内的分桶，不能把今天再加一次。
+      try {
+        const three = tradeWindow(await current.market.history(id, rarity, "7d", enhance), 3, now);
+        if (current === player) return three && three.volume >= (day?.volume ?? 0) ? three : day;
+      } catch {
+        if (current === player) return day;
+      }
+    }).catch(() => undefined);
+    histories.set(key, { time: now, result });
+    return result;
+  }
+
   return {
-    read,
+    read, recipeBook, rankHistory,
     setAuto(enabled) {
       GM_setValue(autoKey, enabled);
       updateAuto(enabled);
@@ -1407,6 +1494,49 @@ function visibleGameEntry(node) {
     rect.top < window.innerHeight && rect.left < window.innerWidth && getComputedStyle(node).visibility === "visible";
 }
 
+async function jumpToMarket(item, id) {
+  const visible = selector => Array.from(document.querySelectorAll(selector)).find(visibleGameEntry);
+  const market = () => visible(".board .market-page");
+  const waitFor = async read => {
+    for (let i = 0; i < 40; i++) {
+      const node = read();
+      if (node) return node;
+      await new Promise(done => setTimeout(done, 50));
+    }
+  };
+  if (!market()) {
+    const entry = Array.from(document.querySelectorAll('button[data-tutorial-target="rail-market"]'))
+      .find(button => button.getClientRects().length && !button.closest('[hidden], [inert], [data-goo-ghost]'));
+    if (!entry || entry.disabled) return false;
+    entry.click();
+  }
+  const page = await waitFor(market);
+  if (!page) return false;
+  const board = page.closest(".board");
+  const grade = Number(item.rarity?.slice(-1) || 0);
+  const level = item.enhance ?? 0;
+  const current = gameChildren(page.querySelector(".market-body")).find(child => child?.props?.item)?.props;
+  if (id && current?.item === id && current.rarity === grade && (current.enhance ?? 0) === level) return true;
+  if (!page.querySelector(".market-list")) {
+    const back = board.querySelector('.market-tabs [data-tab="catalog"], .board-head-phone .board-back');
+    if (!back || page.querySelector(".market-ticket")) return false;
+    back.click();
+  }
+  const list = await waitFor(() => market()?.querySelector(".market-list"));
+  if (!list) return false;
+  const choices = gameChildren(list.closest(".market-body")).find(child => typeof child?.props?.onPick === "function")?.props;
+  const cell = Array.from(list.querySelectorAll("button.market-cell")).find(button => button.getAttribute("aria-label") === item.name);
+  if (id && choices && (cell || choices.listings?.some(row => row.item === id))) {
+    choices.onPick(id, grade, level);
+  } else if (cell && !level) {
+    cell.click();
+    if (grade) (await waitFor(() => market()?.querySelector(`.rarity-pick [data-rarity="${grade}"]`)))?.click();
+  } else {
+    return false;
+  }
+  return Boolean(await waitFor(() => market()?.querySelector(".market-summary .item-name")?.textContent.trim() === item.name));
+}
+
 function createUserscriptPanel(html, styles, icon, inlineStyles) {
   const host = document.createElement("div");
   host.id = "wildreach-journal";
@@ -1436,7 +1566,8 @@ function createUserscriptPanel(html, styles, icon, inlineStyles) {
   let navigate = () => {};
   let frame;
   const viewport = window.visualViewport;
-  const embedded = createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, containEvents }, inlineStyles);
+  const embedded = createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, containEvents, syncEntry }, inlineStyles);
+  const fitLayout = createPanelLayout(sheet, scheduleFit, () => setOpen(false));
   let inlineState;
   let workBar;
   const workChanges = new MutationObserver(() => syncEntry());
@@ -1463,7 +1594,7 @@ function createUserscriptPanel(html, styles, icon, inlineStyles) {
     host.style.setProperty("--wr-y", offset + "px");
     if (anchor != null) launcher.style.setProperty("--anchor", offset + height * anchor + "px");
     if (sheet.hidden) return;
-    embedded.fit(offset, height);
+    fitLayout(offset, height);
     const bounds = sheet.getBoundingClientRect();
     sheet.toggleAttribute("data-wr-short", bounds.height < 420);
     sheet.toggleAttribute("data-wr-tiny", bounds.height < 260);
@@ -1532,6 +1663,12 @@ function createUserscriptPanel(html, styles, icon, inlineStyles) {
     if (!dragged || !event.detail) openPanel();
   });
   collapse.addEventListener("click", () => setOpen(false));
+  // 捕获阶段收起，不拦截本次点击，也不将焦点抢回手札入口。
+  function dismissOutside(event) {
+    if (!sheet.hidden && !event.composedPath().includes(host)) setOpen(false, false);
+  }
+  window.addEventListener("pointerdown", dismissOutside, true);
+  window.addEventListener("click", dismissOutside, true);
   if (typeof GM_registerMenuCommand === "function") {
     GM_registerMenuCommand("展开 / 收起荒野手札", () => sheet.hidden ? openPanel() : setOpen(false));
   }
@@ -1622,6 +1759,24 @@ function createUserscriptPanel(html, styles, icon, inlineStyles) {
       }
     },
     read: reader.snapshot,
+    recipeBook(item) {
+      if (sheet.hidden) return;
+      return gameData.recipeBook(library?.byName.get(item.name)?.id, Number(item.rarity?.slice(-1) || 0), item.enhance ?? 0);
+    },
+    rankHistory(item) {
+      if (sheet.hidden) return;
+      return gameData.rankHistory(library?.byName.get(item.name)?.id, Number(item.rarity?.slice(-1) || 0), item.enhance ?? 0);
+    },
+    async openMarket(item) {
+      let found = false;
+      try {
+        found = await jumpToMarket(item, library?.byName.get(item.name)?.id);
+      } catch {
+        // 游戏改版后仍保留手札内的试算和返回入口。
+      }
+      if (found) setOpen(false, false);
+      else toast("未定位到该商品，请在游戏市场中搜索「" + item.name + "」");
+    },
     setMarketAuto: gameData.setAuto,
     listen(onAlerts, refresh, openTool) {
       refreshPanel = refresh;
@@ -1640,18 +1795,25 @@ function createUserscriptPanel(html, styles, icon, inlineStyles) {
   };
 }
 
-function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, containEvents }, styles) {
-  const strip = document.createElement("div");
-  strip.id = "wildreach-inline";
-  strip.lang = "zh-CN";
-  const shadow = strip.attachShadow({ mode: "open" });
-  const style = document.createElement("style");
-  style.textContent = styles;
-  const row = document.createElement("div");
-  row.setAttribute("role", "group");
-  row.setAttribute("aria-label", "荒野手札");
-  shadow.append(style, row);
-  containEvents(shadow);
+function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, containEvents, syncEntry }, styles) {
+  function createStrip(id) {
+    const host = document.createElement("div");
+    host.id = id;
+    host.lang = "zh-CN";
+    const shadow = host.attachShadow({ mode: "open" });
+    const style = document.createElement("style");
+    style.textContent = styles;
+    const row = document.createElement("div");
+    row.setAttribute("role", "group");
+    row.setAttribute("aria-label", "荒野手札");
+    shadow.append(style, row);
+    containEvents(shadow);
+    return { host, row };
+  }
+
+  const { host: strip, row } = createStrip("wildreach-inline");
+  const { host: entry, row: entryRow } = createStrip("wildreach-inventory-entry");
+  entry.dataset.location = "tabs";
 
   function control(className) {
     const button = document.createElement("button");
@@ -1677,6 +1839,10 @@ function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, cont
   let worth;
   let validPrices;
   const observer = typeof ResizeObserver === "function" ? new ResizeObserver(scheduleFit) : null;
+  // 手机端共用标题栏，切换标签时在下一帧绘制前同步入口和底栏。
+  const tabChanges = new MutationObserver(() => syncEntry());
+  let watchedHead;
+  let watchedTarget;
 
   function mount(status, bar) {
     let body;
@@ -1685,29 +1851,47 @@ function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, cont
       body = Array.from(document.querySelectorAll(".board > .board-body")).reverse().find(visibleGameEntry);
       target = body?.parentElement ?? bar;
     }
-    if (strip.parentElement !== (target ?? null) || (body && strip.nextElementSibling !== body)) {
-      observer?.disconnect();
-      if (target) {
-        strip.dataset.location = body ? "board" : "hud";
-        target.insertBefore(strip, body ?? null);
-        observer?.observe(target);
-      } else {
-        strip.remove();
+    const head = body && target.querySelector(":scope > .board-head-phone");
+    if (head !== watchedHead) {
+      tabChanges.disconnect();
+      watchedHead = head;
+      if (head) {
+        tabChanges.observe(head, { childList: true, subtree: true, attributeFilter: ["aria-selected"] });
+        tabChanges.observe(target, { childList: true });
       }
+    }
+    if (target !== watchedTarget) {
+      observer?.disconnect();
+      if (target) observer?.observe(target);
+      watchedTarget = target;
       scheduleFit();
     }
-    return { body, target };
-  }
-
-  function fit(offset, height) {
-    const bounds = strip.closest(".board")?.getBoundingClientRect();
-    const aligned = bounds && bounds.width >= 300 && bounds.height >= 300 && bounds.left >= 0 &&
-      bounds.right <= window.innerWidth + 1 && bounds.top >= offset - 1 && bounds.bottom <= offset + height + 1;
-    sheet.toggleAttribute("data-wr-aligned", Boolean(aligned));
-    if (!aligned) return;
-    for (const key of ["top", "left", "width", "height"]) {
-      sheet.style.setProperty("--board-" + key, bounds[key] + "px");
+    const lastTab = head?.querySelector('[data-tutorial-target="head-bank"], [data-tutorial-target="head-enhance"]');
+    const title = lastTab?.closest(".board-head-title");
+    const showBank = title && lastTab.matches('[data-tutorial-target="head-bank"][aria-selected="true"]');
+    if (title) {
+      if (entry.parentElement !== title) title.append(entry);
+      if (home.parentElement !== entryRow) entryRow.append(home);
+    } else {
+      entry.remove();
+      if (home.parentElement !== row) row.prepend(home);
     }
+    if (!target || (title && !showBank)) {
+      strip.remove();
+      return;
+    }
+    const location = showBank ? "bank" : body ? "board" : "hud";
+    if (strip.dataset.location !== location) {
+      strip.dataset.location = location;
+    }
+    // 只要求在正文的正确一侧。其他工具也可能插入相邻节点，争抢紧邻位置会让观察器互相触发。
+    const after = location === "bank";
+    const wrongSide = body && Boolean(body.compareDocumentPosition(strip) & Node.DOCUMENT_POSITION_FOLLOWING) !== after;
+    if (strip.parentElement !== target || wrongSide) {
+      if (after) body.after(strip);
+      else target.insertBefore(strip, body ?? null);
+    }
+    return { body, location };
   }
 
   function metric(button, data) {
@@ -1750,8 +1934,9 @@ function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, cont
 
   function render({ status, book, stock } = {}, changed, bar) {
     if (changed) worth = validPrices = undefined;
-    const { body, target } = mount(status, bar);
-    if (!target) return;
+    const mounted = mount(status, bar);
+    if (!mounted) return;
+    const { body, location } = mounted;
     const { job, market, selection } = status;
     if (body?.querySelector(".market-page, .market-rowlist, .market-item, .market-ticket")) {
       if (market?.loaded && !market.levels) {
@@ -1765,7 +1950,7 @@ function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, cont
       }
       return;
     }
-    if (body?.querySelector(".bag-page, .bank-page:not(.fwk-page), .gear-sheet")) {
+    if (location === "bank" || body?.querySelector(".bag-page, .bank-page:not(.fwk-page), .gear-sheet")) {
       worth ??= evaluateWorth(stock, book, "bid");
       present(["worth", "右一身家", fmt(worth.total) + " 银", "gold"],
         stock.filtered ? ["worth", "仓库", "筛选中", "warn"] : ["worth", "缺价", worth.missing + " 种", worth.missing ? "warn" : ""],
@@ -1798,16 +1983,98 @@ function createNativeIntegration({ launcher, sheet, openPanel, scheduleFit, cont
   }
 
   return {
-    mounted: () => strip.isConnected,
-    trigger: () => strip.isConnected ? (lastTrigger.hidden || lastTrigger.disabled ? home : lastTrigger) : null,
-    fit, render
+    mounted: () => home.isConnected,
+    trigger: () => home.isConnected ? (!lastTrigger.isConnected || lastTrigger.hidden || lastTrigger.disabled ? home : lastTrigger) : null,
+    render
   };
 }
 
-const platform = createUserscriptPanel("<svg class=\"symbols\" aria-hidden=\"true\" xmlns=\"http://www.w3.org/2000/svg\">\n    <symbol id=\"fire\" viewBox=\"0 0 24 24\"><path d=\"M12 2c1 6-6 7-4 12-2-1-3-3-3-4-5 12 14 17 15 5 .4-5-3-10-8-13Z\"/><path d=\"M10 21c-2-4 2-5 3-8 3 3 3 6 1 8\"/></symbol>\n    <symbol id=\"route\" viewBox=\"0 0 24 24\"><path d=\"m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2ZM9 3v16m6-14v16\"/></symbol>\n    <symbol id=\"hammer\" viewBox=\"0 0 24 24\"><path d=\"m14 11-9 10-3-3 10-9m-3-3 4-4 5 2 4 4-4 4-4-4-2 1Z\"/></symbol>\n    <symbol id=\"coins\" viewBox=\"0 0 24 24\"><ellipse cx=\"9\" cy=\"6\" rx=\"7\" ry=\"3\"/><path d=\"M2 6v4c0 2 3 3 6 3m8-7v3M2 10v4c0 2 2 3 5 3\"/><circle cx=\"16\" cy=\"15.5\" r=\"6\"/><path d=\"M16 14v3\"/></symbol>\n    <symbol id=\"bell\" viewBox=\"0 0 24 24\"><path d=\"M5 9a7 7 0 1 1 14 0v4l2 4H3l2-4zm5 11q2 3 4 0\"/></symbol>\n    <symbol id=\"bag\" viewBox=\"0 0 24 24\"><path d=\"M9 5V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1m-5 0h4a6 6 0 0 1 6 6v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-9a6 6 0 0 1 6-6ZM8 21v-7h8v7m-6-11h4\"/></symbol>\n    <symbol id=\"help\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M9 9a3 3 0 1 1 5 2.2c-1 .7-2 1-2 2.3M12 17h.01\"/></symbol>\n    <symbol id=\"arrow\" viewBox=\"0 0 24 24\"><path d=\"M4 12h16m-6-6 6 6-6 6\"/></symbol>\n    <symbol id=\"out\" viewBox=\"0 0 24 24\"><path d=\"M5 19 19 5M8 5h11v11\"/></symbol>\n    <symbol id=\"close\" viewBox=\"0 0 24 24\"><path d=\"m6 6 12 12M18 6 6 18\"/></symbol>\n    <symbol id=\"watch\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"14\" r=\"8\"/><path d=\"M12 10v4l3 1M10 2h4m-2 0v4m7 2 2-2\"/></symbol>\n    <symbol id=\"plus\" viewBox=\"0 0 24 24\"><path d=\"M4 12h16M12 4v16\"/></symbol>\n    <symbol id=\"rank\" viewBox=\"0 0 24 24\"><path d=\"M3 20h18M5 16v-5h3v5m3 0V5h3v11m3 0V8h3v8\"/></symbol>\n    <symbol id=\"compass\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"m16 8-2.5 5.5L8 16l2.5-5.5ZM12 1v3m0 16v3M1 12h3m16 0h3\"/></symbol>\n  </svg>\n  <header>\n    <div class=\"bar\">\n      <img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAABqklEQVR42mNkwAHUJJT+MwwicOvFPUZs4kwMQxwMeQ+w4Eo2odrmg8qhqxkY/mNLTqNJaKABIzHJxkGMA84+8OoH1R3RUosoYGqaCRd+q6+eHC2FBmcphAvQOtkwaNkixJcjKbp2mGDSGk1CQ6IUolpSQQZIyYYogJSc1CNOjCahwVkKIVdY1AM/R2NgtCLDBVxmZWIV35M2HcGeyY5Qn044OX1edAjO5jVhxGrOaBIa0kkIOdlkHroAZ0+3M8CqBldyMjfGnlROnkWUhOYMP0ZLoaGVhMyNf2CNSlzJBkVv2Uw428gH0aaajiM5oZRaSEmrWgApTO9yIdQYf0OI7x9NQkOgFEJONsjJAxdATjbIAKWkwlHxVeNIfiju2XJytBQa/D0yp7kVWBWdwxF9xABcSQLZTGQ1xNj1Yf3+0SQ0OJOQQKAj2Qa9uXAPzhYxUCLbnLQiSzh7Vt/x0SQ0PJrTuJIHsjglyQk52ZCanEaT0KAqhf4oytPN4qpF0WTr7bJtG01CgycJMeCYZqVncsKVtNriliKKy/sPGUanWQd9Ehpd7DGahEgHANtakCKSj5PQAAAAAElFTkSuQmCC\" alt=\"\" width=\"32\" height=\"32\">\n      <h1>荒野手札</h1>\n      <span id=\"connection\" class=\"status\" role=\"status\">连接中</span>\n      <button class=\"link\" id=\"exitDemo\" hidden>退出示例</button>\n      <button id=\"helpOpen\" class=\"icon-button\" aria-label=\"使用说明\" title=\"使用说明\"><svg><use href=\"#help\"/></svg></button>\n      <button id=\"collapse\" class=\"icon-button\" aria-label=\"收起手札\" title=\"收起手札（Esc）\" hidden><svg><use href=\"#close\"/></svg></button>\n    </div>\n    <nav role=\"tablist\" aria-label=\"助手工具\">\n      <button role=\"tab\" id=\"tab-watch\" aria-controls=\"watchPane\" aria-selected=\"true\"><svg><use href=\"#fire\"/></svg>挂机</button>\n      <button role=\"tab\" id=\"tab-plan\" aria-controls=\"planPane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#route\"/></svg>规划</button>\n      <button role=\"tab\" id=\"tab-batch\" aria-controls=\"batchPane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#hammer\"/></svg>合成表</button>\n      <button role=\"tab\" id=\"tab-sale\" aria-controls=\"salePane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#coins\"/></svg>市场</button>\n      <button role=\"tab\" id=\"tab-worth\" aria-controls=\"worthPane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#bag\"/></svg>身家</button>\n      <button role=\"tab\" id=\"tab-rank\" aria-controls=\"rankPane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#rank\"/></svg>对比</button>\n      <button role=\"tab\" id=\"tab-adventure\" aria-controls=\"adventurePane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#compass\"/></svg>冒险</button>\n    </nav>\n  </header>\n  <main>\n    <section role=\"tabpanel\" id=\"watchPane\" aria-labelledby=\"tab-watch\">\n      <article id=\"welcome\" class=\"card\">\n        <div class=\"scenery\">\n          <span class=\"overline\">WILDREACH IDLE</span>\n          <h2 id=\"welcomeTitle\">正在寻找游戏</h2>\n        </div>\n        <div class=\"pad stack\">\n          <p id=\"welcomeHint\">切换到游戏标签页，助手就会自动连接。</p>\n          <div class=\"actions\">\n            <a href=\"https://cn.wildreachidle.com/\" target=\"_blank\" rel=\"noreferrer\" class=\"button primary\" id=\"openGame\">打开游戏<svg><use href=\"#out\"/></svg></a>\n            <button id=\"enterDemo\">体验示例</button>\n          </div>\n        </div>\n      </article>\n      <article id=\"overview\" class=\"card\" hidden>\n        <div class=\"scenery\">\n          <span class=\"status\" id=\"jobState\"></span>\n          <h2 id=\"jobName\"></h2>\n          <p id=\"skill\"></p>\n        </div>\n        <div class=\"pad stack\">\n          <p id=\"jobNote\" class=\"hint\" hidden></p>\n          <div class=\"stack small-gap\" id=\"step\">\n            <div class=\"line\"><span>单次进度</span><strong id=\"stepTime\"></strong></div>\n            <progress id=\"stepBar\" aria-label=\"单次工作进度\" max=\"1\"></progress>\n          </div>\n          <div class=\"metrics\">\n            <div><span>理论次数 / 时</span><strong id=\"speed\"></strong></div>\n            <div><span id=\"leftLabel\">剩余次数</span><strong id=\"left\"></strong></div>\n            <div><span>预计完成</span><strong id=\"finish\" class=\"gold\"></strong></div>\n          </div>\n          <div class=\"line divided\"><span>工作队列</span><strong id=\"queue\"></strong></div>\n          <p id=\"queueItems\" class=\"hint\" hidden></p>\n          <p id=\"timingHint\" class=\"hint\"></p>\n        </div>\n      </article>\n      <button id=\"routeAlert\" class=\"card route-alert\" hidden></button>\n      <article id=\"record\" class=\"card pad stack\" hidden>\n        <div class=\"heading\">\n          <h2><svg><use href=\"#watch\"/></svg>本次记录</h2>\n          <span class=\"clock\" id=\"sessionTime\"></span>\n          <button class=\"link\" id=\"resetSession\" title=\"从当前余额重新计算\">重新计时</button>\n        </div>\n        <div class=\"metrics\">\n          <div><span>银币余额</span><strong id=\"silver\"></strong></div>\n          <div><span>银币增减</span><strong id=\"delta\"></strong></div>\n          <div><span>折合 / 时</span><strong id=\"hourly\"></strong></div>\n        </div>\n        <p class=\"hint\" id=\"sessionHint\"></p>\n        <div class=\"stack small-gap divided\">\n          <div class=\"line\"><span class=\"inline\"><svg><use href=\"#bag\"/></svg>背包</span><strong id=\"bagCount\"></strong></div>\n          <progress id=\"bagBar\" aria-label=\"背包使用率\" max=\"1\"></progress>\n        </div>\n      </article>\n      <article id=\"shortcuts\" class=\"card pad\">\n        <h2>随手算</h2>\n        <p class=\"hint\">点「体验示例」试用合成表、行情和技能排行。</p>\n        <button class=\"shortcut\" data-goto=\"plan\"><svg><use href=\"#route\"/></svg>采集与升级时间<svg><use href=\"#arrow\"/></svg></button>\n        <button class=\"shortcut\" data-goto=\"batch\"><svg><use href=\"#hammer\"/></svg>制作缺料与成本<svg><use href=\"#arrow\"/></svg></button>\n        <button class=\"shortcut\" data-goto=\"sale\"><svg><use href=\"#coins\"/></svg>市场税后利润<svg><use href=\"#arrow\"/></svg></button>\n        <button class=\"shortcut\" data-goto=\"worth\"><svg><use href=\"#bag\"/></svg>身家与库存明细<svg><use href=\"#arrow\"/></svg></button>\n        <button class=\"shortcut\" data-goto=\"rank\"><svg><use href=\"#rank\"/></svg>赚钱与升级方案<svg><use href=\"#arrow\"/></svg></button>\n      </article>\n      <article class=\"card pad\" id=\"notifications\">\n        <div class=\"heading\">\n          <h2><svg><use href=\"#bell\"/></svg>挂机提醒</h2>\n          <button class=\"link\" id=\"testAlert\">发送测试</button>\n        </div>\n        <label class=\"switch\">停工或回到待机<input type=\"checkbox\" role=\"switch\" data-alert=\"stop\"></label>\n        <label class=\"switch\">背包装满<input type=\"checkbox\" role=\"switch\" data-alert=\"full\"></label>\n        <label class=\"switch\">当前技能升级<input type=\"checkbox\" role=\"switch\" data-alert=\"level\"></label>\n        <p class=\"hint\" id=\"alertHint\">可以收起侧栏，请保持游戏标签页打开。浏览器休眠时提醒可能延迟。</p>\n      </article>\n    </section>\n\n    <section role=\"tabpanel\" id=\"planPane\" aria-labelledby=\"tab-plan\" hidden>\n      <article class=\"card pad source stack\">\n        <div class=\"heading\">\n          <div><p class=\"eyebrow\">规划项目</p><h2 id=\"planTitle\">采集或制作</h2></div>\n          <button class=\"primary compact\" id=\"pickPlan\">选择项目</button>\n        </div>\n        <p class=\"hint\" id=\"planFacts\"></p>\n        <button class=\"route-alert\" id=\"planRoute\" hidden></button>\n        <button class=\"compact\" id=\"planNext\" hidden></button>\n        <div id=\"planFromGame\" class=\"stack small-gap divided\" hidden>\n          <div class=\"heading\">\n            <div><p class=\"eyebrow\" id=\"planSource\"></p><h2 id=\"selectionName\"></h2></div>\n            <button class=\"compact\" id=\"usePlan\" disabled>用这个</button>\n          </div>\n          <p class=\"hint\" id=\"selectionInfo\"></p>\n          <div id=\"levelPlans\" class=\"stack small-gap\" hidden></div>\n        </div>\n      </article>\n      <article class=\"card pad stack\">\n        <div class=\"heading\"><h2>想攒到多少？</h2><button class=\"link\" data-reset=\"plan\">重置</button></div>\n        <div class=\"fields\">\n          <label><span id=\"planTargetLabel\">目标总数（含已有）</span><input data-bind=\"plan.target\" inputmode=\"numeric\" data-type=\"count\" placeholder=\"例如 100\"></label>\n          <label><span id=\"planOwnedLabel\">现在已有</span><input data-bind=\"plan.owned\" inputmode=\"numeric\" data-type=\"count\"></label>\n        </div>\n        <p class=\"hint\" id=\"planExample\">例如已有 20 件，想攒到 100 件，就再做 80 件。</p>\n        <details id=\"planAdvanced\">\n          <summary>手动调整速度和经验</summary>\n          <div class=\"stack\">\n            <label>项目名称<input data-bind=\"plan.name\" maxlength=\"50\" placeholder=\"例如开采铜矿\"></label>\n            <div class=\"segmented\" aria-label=\"计算方式\" role=\"group\">\n              <button data-mode=\"rate\" aria-pressed=\"true\">按时产</button>\n              <button data-mode=\"turn\" aria-pressed=\"false\">按单次</button>\n            </div>\n            <label id=\"rateInputs\">每小时产量<input data-bind=\"plan.rate\" inputmode=\"decimal\" data-type=\"decimal\" data-positive placeholder=\"如 720\"></label>\n            <div class=\"fields\" id=\"turnInputs\" hidden>\n              <label>单次耗时（秒）<input data-bind=\"plan.seconds\" inputmode=\"decimal\" data-type=\"decimal\" data-positive placeholder=\"如 5\"></label>\n              <label>单次产出<input data-bind=\"plan.perTurn\" inputmode=\"numeric\" data-type=\"count\" data-positive></label>\n            </div>\n            <div class=\"fields\">\n              <label>每小时可得经验<input data-bind=\"plan.xpRate\" inputmode=\"decimal\" data-type=\"decimal\" data-positive placeholder=\"例如 6000\"></label>\n              <label>升级还差经验<input data-bind=\"plan.xpNeed\" inputmode=\"decimal\" data-type=\"decimal\" placeholder=\"只影响升级时间\"></label>\n            </div>\n            <button id=\"useSkill\" hidden></button>\n          </div>\n        </details>\n      </article>\n      <article class=\"card pad results stack\">\n        <div class=\"line\"><h2>预计用时</h2><strong id=\"planTime\" class=\"big\"></strong></div>\n        <div class=\"line\"><span>目标还差</span><strong id=\"planGap\"></strong></div>\n        <div class=\"line\"><span>现在开始，约完成于</span><strong id=\"planEnd\"></strong></div>\n        <div class=\"line\"><span>期间可得经验</span><strong id=\"planXP\"></strong></div>\n        <div class=\"line\"><span>升到下一级用时</span><strong id=\"planLevel\"></strong></div>\n        <p class=\"hint\" id=\"planHint\"></p>\n      </article>\n    </section>\n\n    <section role=\"tabpanel\" id=\"batchPane\" aria-labelledby=\"tab-batch\" hidden>\n      <article class=\"card pad stack\" id=\"recipeCard\">\n        <div class=\"heading\">\n          <h2><svg><use href=\"#hammer\"/></svg>合成图鉴</h2>\n          <button class=\"link\" id=\"openPicks\">查看自选</button>\n        </div>\n        <div id=\"atlasLayout\" class=\"stack\">\n          <div id=\"atlasIndex\" class=\"stack small-gap\">\n            <input type=\"search\" id=\"recipeSearch\" placeholder=\"搜物品、材料、技能或怪物\" aria-label=\"搜索合成图鉴\" maxlength=\"60\" enterkeyhint=\"search\">\n            <div class=\"segmented\" role=\"group\" aria-label=\"图鉴目录\">\n              <button data-shelf=\"craft\" aria-pressed=\"true\">配方</button>\n              <button data-shelf=\"all\" aria-pressed=\"false\">物品</button>\n              <button data-shelf=\"stars\" aria-pressed=\"false\">收藏</button>\n              <button data-shelf=\"recent\" aria-pressed=\"false\">最近</button>\n            </div>\n            <div id=\"atlasFilters\" class=\"fields\">\n              <select aria-label=\"制作技能\" id=\"recipeSkill\"></select>\n              <select aria-label=\"制作条件\" id=\"recipeScope\"><option value=\"all\">全部等级</option><option value=\"eligible\">等级可做</option><option value=\"ready\">现料够做</option><option value=\"next\">即将解锁</option></select>\n            </div>\n            <div class=\"heading\">\n              <small id=\"recipeHint\" role=\"status\"></small>\n              <select id=\"recipeLevel\" aria-label=\"等级段\"></select>\n            </div>\n            <div class=\"atlas-pager\" id=\"atlasPager\">\n              <button class=\"compact\" id=\"atlasPrev\" aria-label=\"上一页\">‹</button>\n              <select id=\"atlasPage\" aria-label=\"跳到第几页\"></select>\n              <button class=\"compact\" id=\"atlasNext\" aria-label=\"下一页\">›</button>\n            </div>\n            <div id=\"recipeRows\" class=\"atlas-grid\"></div>\n            <p id=\"atlasHelp\" class=\"hint\">点物品查来源和用途。电脑悬停按 <kbd>R</kbd> 查配方，按 <kbd>U</kbd> 查用途。</p>\n          </div>\n          <div id=\"atlasDetail\" class=\"stack\" hidden>\n            <div id=\"atlasTop\" class=\"stack\"></div>\n            <div id=\"atlasUsesFilter\" class=\"fields\" hidden>\n              <input type=\"search\" id=\"atlasFind\" placeholder=\"搜成品或技能\" aria-label=\"在用途中搜索成品或技能\" maxlength=\"60\" enterkeyhint=\"search\">\n              <select id=\"atlasScope\" aria-label=\"用途条件\">\n                <option value=\"all\">全部用途</option><option value=\"eligible\">等级可做</option><option value=\"ready\">现料够做</option><option value=\"next\">即将解锁</option>\n              </select>\n            </div>\n            <div id=\"atlasResults\" class=\"stack\"></div>\n          </div>\n        </div>\n        <button class=\"compact\" id=\"resumeBatch\" hidden>继续上次试算</button>\n      </article>\n      <article id=\"batchSelection\" class=\"card pad source stack\" hidden>\n        <div class=\"heading\">\n          <div><p class=\"eyebrow\" id=\"batchLabel\"></p><h2 id=\"batchTitle\"></h2></div>\n          <button class=\"compact\" id=\"backRecipes\">换配方</button>\n        </div>\n        <div class=\"fields\" id=\"batchScale\">\n          <label>制作几次<input id=\"batchTurns\" value=\"1\" inputmode=\"numeric\" data-type=\"count\" data-positive></label>\n          <button id=\"useStock\" class=\"compact\"></button>\n        </div>\n        <p class=\"hint\" id=\"batchFacts\"></p>\n        <button class=\"route-alert\" id=\"batchRoute\" hidden></button>\n        <div id=\"ingredientList\"></div>\n      </article>\n      <article id=\"batchResults\" class=\"card pad results stack\" hidden>\n        <div class=\"line\"><h2>整批成本</h2><strong class=\"big\" id=\"batchTotal\"></strong></div>\n        <div class=\"line\"><span>平均每件成本</span><strong id=\"batchUnit\"></strong></div>\n        <div class=\"line\"><span>只买缺少的材料</span><strong id=\"batchPurchase\"></strong></div>\n        <p class=\"hint\" id=\"batchHint\"></p>\n        <div class=\"stack small-gap divided\" id=\"batchOffers\"></div>\n        <button class=\"primary\" id=\"toSale\" disabled>试算其他售价<svg><use href=\"#arrow\"/></svg></button>\n        <div class=\"actions\"><button class=\"compact\" id=\"planBatch\">按这批规划</button><button class=\"compact\" id=\"compareBatch\">加入对比</button></div>\n      </article>\n      <details class=\"card pad\" id=\"batchEditor\">\n        <summary>手动填写或修改配方</summary>\n        <div class=\"stack\">\n          <div id=\"batchFromGame\" class=\"stack small-gap\">\n            <div class=\"heading\">\n              <div><p class=\"eyebrow\">游戏中正在查看</p><h2 id=\"batchSource\"></h2></div>\n              <button class=\"compact\" id=\"useBatch\" disabled>用这个</button>\n            </div>\n            <p class=\"hint\" id=\"batchInfo\"></p>\n          </div>\n          <div class=\"heading\"><h2>整批用料</h2><button class=\"link\" data-reset=\"batch\">重置</button></div>\n          <div class=\"product-fields\">\n            <label>产物名称<input data-bind=\"batch.name\" maxlength=\"50\" placeholder=\"如铜锭\"></label>\n            <label>品级<select data-bind=\"batch.rarity\" data-grade-select></select></label>\n          </div>\n          <div class=\"fields\">\n            <label>这批做出几件<input data-bind=\"batch.output\" inputmode=\"numeric\" data-type=\"count\" data-positive></label>\n            <label>整批制作费（银）<input data-bind=\"batch.fee\" inputmode=\"decimal\" data-type=\"money\"></label>\n          </div>\n          <p class=\"hint\">已有材料也计入成本。免费填 0，留空表示待报价。</p>\n          <button class=\"compact\" id=\"priceMaterials\" disabled>按左一补齐材料价</button>\n          <div id=\"materials\"></div>\n          <button id=\"addMaterial\" class=\"dashed\"><svg><use href=\"#plus\"/></svg>添加材料</button>\n          <div class=\"heading divided\" id=\"optionEditor\"><h2><svg><use href=\"#rank\"/></svg>手动对比参数</h2></div>\n          <div class=\"fields\">\n            <label>技能<input data-bind=\"batch.skill\" maxlength=\"24\" placeholder=\"如锻造\"></label>\n            <label>整批耗时（秒）<input data-bind=\"batch.seconds\" data-type=\"decimal\" data-positive inputmode=\"decimal\" placeholder=\"对比时需要\"></label>\n            <label>整批经验<input data-bind=\"batch.experience\" data-type=\"decimal\" inputmode=\"decimal\" placeholder=\"升级对比用\"></label>\n            <label>缺价时的售价<input data-bind=\"batch.salePrice\" data-type=\"count\" data-positive inputmode=\"numeric\" placeholder=\"选填，整数银币\"></label>\n          </div>\n          <p class=\"hint\">比较时优先套用行情，缺价时使用手填价。无材料的采集可移除材料行，费用填 0。</p>\n          <button class=\"compact\" id=\"saveOption\">保存手填方案并对比</button>\n        </div>\n      </details>\n    </section>\n\n    <section role=\"tabpanel\" id=\"salePane\" aria-labelledby=\"tab-sale\" hidden>\n      <article class=\"card pad source stack\">\n        <div class=\"heading\">\n          <h2 id=\"marketName\">市场行情</h2>\n          <button class=\"primary compact\" id=\"pickSale\">选物品试算</button>\n        </div>\n        <p class=\"hint\" id=\"marketInfo\"></p>\n        <div id=\"marketSync\" hidden>\n          <div class=\"heading\">\n            <label class=\"switch\">后台读行情<input type=\"checkbox\" role=\"switch\" id=\"marketAuto\" aria-describedby=\"syncHint\"></label>\n            <button class=\"compact\" id=\"marketOnce\" aria-describedby=\"syncState\">读取一次</button>\n          </div>\n          <p class=\"hint\" id=\"syncState\" role=\"status\"></p>\n          <p class=\"hint\" id=\"syncHint\">开启后，游戏在前台时每 5 分钟查询一次市场目录。无需开市场，不会下单。</p>\n        </div>\n        <div id=\"quoteButtons\" class=\"fields\" hidden>\n          <button data-quote=\"ask\"><span>左一 · 最低卖价</span><strong id=\"askPrice\"></strong><small id=\"askQty\"></small></button>\n          <button data-quote=\"bid\"><span>右一 · 最高收购</span><strong id=\"bidPrice\"></strong><small id=\"bidQty\"></small></button>\n        </div>\n        <button id=\"useTicket\" hidden></button>\n      </article>\n      <div class=\"segmented\" role=\"group\" aria-label=\"市场工具\">\n        <button data-market-page=\"book\" aria-pressed=\"true\" id=\"bookTab\">行情簿</button>\n        <button data-market-page=\"calculator\" aria-pressed=\"false\">售价试算</button>\n      </div>\n      <article id=\"bookCard\" class=\"card pad stack\">\n        <div class=\"heading\">\n          <h2>本机行情</h2>\n          <button class=\"link\" id=\"importPrices\">导入</button>\n          <input type=\"file\" id=\"priceFile\" accept=\".json,application/json\" aria-label=\"导入本站行情文件\" hidden>\n          <button class=\"link\" id=\"exportPrices\">导出</button>\n          <button class=\"link\" id=\"clearPrices\">清空</button>\n        </div>\n        <input id=\"bookSearch\" type=\"search\" aria-label=\"搜索行情\" placeholder=\"搜索商品、品级或强化等级\" maxlength=\"60\">\n        <p class=\"hint\" id=\"bookTip\"></p>\n        <div class=\"price-grid column-labels\"><span>商品 / 记录时间</span><span>左一 · 卖</span><span>右一 · 收</span></div>\n        <div id=\"bookRows\"></div>\n        <button class=\"dashed\" id=\"bookMore\" hidden>显示更多</button>\n        <p class=\"hint\">点击价格试算。「总」是挂单总量，不是一档量；「×」是详情中的一档量。未分级列表价仅作普通未强化参考，行情满 24 小时不再套用。</p>\n      </article>\n      <article class=\"card pad stack\" data-calculator hidden>\n        <div class=\"heading\"><h2 id=\"saleTitle\">出售试算</h2><button class=\"link\" data-reset=\"sale\">重置</button></div>\n        <p id=\"saleChoice\" class=\"hint\">点「选物品试算」或在行情簿中点价格。</p>\n        <button id=\"saleReference\" class=\"route-alert\" hidden></button>\n        <div class=\"fields\" id=\"salePrices\" hidden>\n          <button class=\"compact\" data-sale-side=\"ask\"></button>\n          <button class=\"compact\" data-sale-side=\"bid\"></button>\n        </div>\n        <div class=\"fields\">\n          <label>每件卖多少银<input data-bind=\"sale.price\" inputmode=\"numeric\" data-type=\"count\" data-positive placeholder=\"可改价试算\"></label>\n          <label>出售数量<input data-bind=\"sale.quantity\" inputmode=\"numeric\" data-type=\"count\" data-positive></label>\n          <label>成本怎么算<select id=\"saleBasis\"></select></label>\n          <label>这批总成本（银）<input data-bind=\"sale.cost\" inputmode=\"decimal\" data-type=\"money\" placeholder=\"可直接改总价\"></label>\n        </div>\n        <p class=\"hint\" id=\"saleDepth\"></p>\n        <details id=\"saleAdvanced\">\n          <summary>修改商品、品级或回收价</summary>\n          <div class=\"stack\">\n            <div class=\"product-fields\">\n              <label>商品名称<input data-bind=\"sale.name\" maxlength=\"50\" placeholder=\"如铜锭\"></label>\n              <label>品级<select data-bind=\"sale.rarity\" data-grade-select></select></label>\n            </div>\n            <label>商人回收单价（银）<input data-bind=\"sale.merchant\" inputmode=\"decimal\" data-type=\"money\" placeholder=\"未知时可补填\"></label>\n          </div>\n        </details>\n      </article>\n      <article class=\"card pad results stack\" data-calculator hidden>\n        <div class=\"line\"><h2>税后净利润</h2><strong class=\"big\" id=\"profit\"></strong></div>\n        <div class=\"metrics\">\n          <div><span>保本单价</span><strong id=\"breakEven\"></strong></div>\n          <div><span>单件净利</span><strong id=\"unitProfit\"></strong></div>\n          <div><span>成本回报率</span><strong id=\"roi\"></strong></div>\n        </div>\n        <div class=\"line divided\"><span>成交总额</span><strong id=\"gross\"></strong></div>\n        <div class=\"line\"><span>卖方税（3%）</span><strong id=\"tax\"></strong></div>\n        <div class=\"line\"><span>税后实收</span><strong id=\"net\"></strong></div>\n        <div class=\"line divided\"><span id=\"merchantLabel\">商人每件回收</span><strong id=\"merchantUnit\"></strong></div>\n        <div class=\"line\"><span>整批卖给商人</span><strong id=\"merchantTotal\"></strong></div>\n        <div class=\"line\"><span>走市场多赚</span><strong id=\"vsMerchant\"></strong></div>\n        <p class=\"hint\" id=\"saleHint\"></p>\n      </article>\n    </section>\n    <section role=\"tabpanel\" id=\"worthPane\" aria-labelledby=\"tab-worth\" hidden>\n      <article class=\"card\">\n        <div class=\"scenery balance\">\n          <span class=\"eyebrow\">已知身家 · 银币</span>\n          <h2 id=\"worthTotal\">—</h2>\n          <p id=\"worthSummary\">等待读取当前角色的库存</p>\n        </div>\n        <div class=\"pad stack\">\n          <div class=\"segmented\" role=\"group\" aria-label=\"库存估值方式\">\n            <button data-worth-side=\"bid\" aria-pressed=\"true\">右一估值</button>\n            <button data-worth-side=\"ask\" aria-pressed=\"false\">左一挂售</button>\n            <button data-worth-side=\"merchant\" aria-pressed=\"false\">商人回收</button>\n          </div>\n          <div class=\"metrics\">\n            <div><span>银币余额</span><strong id=\"worthSilver\"></strong></div>\n            <div><span>物品估值</span><strong id=\"worthGoods\"></strong></div>\n            <div><span>缺价种类</span><strong id=\"worthMissing\"></strong></div>\n          </div>\n          <div class=\"line divided\"><span>右一已知深度内可卖</span><strong id=\"worthLiquid\"></strong></div>\n          <p class=\"hint\" id=\"worthHint\"></p>\n        </div>\n      </article>\n      <article class=\"card pad stack\">\n        <div class=\"heading\"><h2>本次库存快照</h2><button class=\"link\" id=\"clearInventory\">清空快照</button></div>\n        <div class=\"stock-sources\" id=\"stockSources\"></div>\n        <p class=\"hint\" id=\"stockHint\"></p>\n      </article>\n      <article class=\"card pad stack\">\n        <div class=\"heading\"><h2>物品明细</h2><button class=\"link\" data-goto=\"sale\" id=\"toBook\">查看行情</button></div>\n        <input id=\"stockSearch\" type=\"search\" aria-label=\"搜索库存\" placeholder=\"搜索物品、品级或存放处\" maxlength=\"60\">\n        <div id=\"stockRows\"></div>\n        <button class=\"dashed\" id=\"stockMore\" hidden>显示更多</button>\n      </article>\n    </section>\n    <section role=\"tabpanel\" id=\"rankPane\" aria-labelledby=\"tab-rank\" hidden>\n      <article class=\"card pad source stack\">\n        <div class=\"heading\"><h2>收益对比</h2><small id=\"rankCount\"></small></div>\n        <div class=\"segmented\" role=\"group\" aria-label=\"比较指标\">\n          <button data-rank-mode=\"profit\" aria-pressed=\"true\">最赚钱</button>\n          <button data-rank-mode=\"upgrade\" aria-pressed=\"false\">最省钱升级</button>\n        </div>\n        <div class=\"fields\">\n          <label>对比范围<select id=\"rankScope\"><option value=\"eligible\">等级可做</option><option value=\"ready\">现料够做</option><option value=\"picks\">我的自选</option></select></label>\n          <label>技能<select id=\"rankSkill\"></select></label>\n          <label>产物卖给谁<select id=\"sellSide\"><option value=\"bid\">右一 · 即卖</option><option value=\"ask\">左一 · 挂售</option><option value=\"merchant\">商人回收</option></select></label>\n          <label id=\"levelGoal\" hidden>升到几级<input id=\"targetLevel\" data-type=\"count\" data-positive inputmode=\"numeric\" placeholder=\"默认下一级\"></label>\n          <label id=\"xpGoal\" hidden>还需经验<input id=\"targetXP\" data-type=\"decimal\" data-positive inputmode=\"decimal\" placeholder=\"如 1000\"></label>\n        </div>\n        <p id=\"rankProgress\" class=\"hint\" hidden></p>\n        <p class=\"hint\" id=\"rankHint\"></p>\n        <div class=\"actions\" id=\"rankLinks\">\n          <button class=\"link\" id=\"rankRecipes\">去合成表选配方</button>\n          <button class=\"link\" id=\"rankMarket\">去市场读行情</button>\n        </div>\n        <div id=\"rankFallback\" class=\"stack small-gap divided\" hidden>\n          <button class=\"compact\" id=\"captureOption\"></button>\n          <button class=\"link\" id=\"rankFillXP\" hidden></button>\n        </div>\n      </article>\n      <details id=\"skillLeaders\" class=\"card pad\" hidden open>\n        <summary>各技能最高时薪 · 点选查看</summary>\n        <div id=\"rankSummary\"></div>\n      </details>\n      <div class=\"stack\" id=\"rankRows\"></div>\n      <button class=\"dashed\" id=\"rankMore\" hidden>显示更多</button>\n      <p class=\"hint\">自有材料也按左一计价。同种产物合并扣 3% 卖方税，商人不扣税。按当前速度、普通产物和一档价估算，不计往返、补给、额外掉落或升级后新配方。手填方案按每批结算。</p>\n    </section>\n    <section role=\"tabpanel\" id=\"adventurePane\" aria-labelledby=\"tab-adventure\" hidden>\n      <div class=\"segmented\" id=\"adventureNav\" role=\"group\" aria-label=\"冒险工具\">\n        <button data-adventure=\"route\" aria-pressed=\"true\">顺路</button>\n        <button data-adventure=\"gift\" aria-pressed=\"false\">送礼</button>\n        <button data-adventure=\"quest\" aria-pressed=\"false\">委托</button>\n        <button data-adventure=\"fight\" aria-pressed=\"false\">出战</button>\n        <button data-adventure=\"book\" aria-pressed=\"false\">刷书</button>\n      </div>\n      <article id=\"adventureTools\" class=\"card pad stack small-gap\">\n        <div class=\"heading\"><h2 id=\"adventureTitle\"></h2><small class=\"gold\" id=\"adventureCount\"></small></div>\n        <div class=\"fields\" id=\"adventureFilter\">\n          <input type=\"search\" id=\"adventureSearch\" aria-label=\"筛选冒险目标\" maxlength=\"50\">\n          <select id=\"adventureChoice\" aria-label=\"选择冒险目标\"></select>\n        </div>\n        <div class=\"fields\" id=\"giftFilters\" hidden>\n          <select aria-label=\"送礼策略\" id=\"giftMode\"><option value=\"budget\">买礼最省</option><option value=\"fast\">尽快达标</option><option value=\"stock\">库存优先</option></select>\n          <select aria-label=\"好感目标\" id=\"giftTarget\"><option value=\"\">下一门槛</option><option value=\"20\">相识 · 15</option><option value=\"60\">友好 · 40</option><option value=\"120\">亲近 · 60</option><option value=\"150\">缘分 · 75</option><option value=\"180\">满好感 · 90</option></select>\n        </div>\n        <div class=\"segmented\" id=\"questFilters\" role=\"group\" aria-label=\"按奖励找委托\" hidden>\n          <button data-reward=\"all\" aria-pressed=\"true\">全部</button><button data-reward=\"speed\">永久加速</button><button data-reward=\"recipe\">配方</button><button data-reward=\"item\">物品</button>\n        </div>\n        <label class=\"switch\" id=\"wageFilter\" hidden>计入这段时间本可赚的银币<input id=\"bookWage\" type=\"checkbox\" role=\"switch\" checked></label>\n        <p class=\"hint\" id=\"adventureHint\"></p>\n      </article>\n      <div id=\"adventureBody\" class=\"stack\"></div>\n    </section>\n  </main>\n  <template id=\"materialRow\">\n    <div class=\"material stack small-gap\">\n      <div class=\"heading\">\n        <input data-field=\"name\" placeholder=\"材料名称\" aria-label=\"材料名称\" maxlength=\"50\">\n        <select data-grade-select aria-label=\"材料品级\"></select>\n        <strong data-short></strong>\n        <button class=\"icon-button\" data-remove aria-label=\"移除材料\" title=\"移除材料\"><svg><use href=\"#close\"/></svg></button>\n      </div>\n      <div class=\"fields three\">\n        <label>已有<input data-field=\"have\" inputmode=\"numeric\" data-type=\"count\"></label>\n        <label>整批所需<input data-field=\"need\" inputmode=\"numeric\" data-type=\"count\" data-positive placeholder=\"数量\"></label>\n        <label>单价<input data-field=\"price\" inputmode=\"decimal\" data-type=\"money\" placeholder=\"待填\"></label>\n      </div>\n      <button class=\"link\" data-material-price hidden></button>\n    </div>\n  </template>\n  <dialog id=\"picker\" aria-labelledby=\"pickerTitle\">\n    <div class=\"heading\"><h2 id=\"pickerTitle\"></h2><button id=\"pickerClose\" class=\"icon-button\" aria-label=\"关闭选择\"><svg><use href=\"#close\"/></svg></button></div>\n    <input type=\"search\" id=\"pickerSearch\" placeholder=\"输入名称或技能\" aria-label=\"搜索项目或物品\" maxlength=\"60\" autofocus>\n    <div id=\"pickerList\">\n      <div id=\"pickerRows\"></div>\n      <button class=\"dashed\" id=\"pickerMore\" hidden>显示更多</button>\n    </div>\n  </dialog>\n  <dialog id=\"guide\" aria-labelledby=\"guideTitle\">\n    <div class=\"heading\"><h2 id=\"guideTitle\">使用手札</h2><button id=\"helpClose\" class=\"icon-button\" aria-label=\"关闭说明\" autofocus><svg><use href=\"#close\"/></svg></button></div>\n    <div class=\"stack\">\n      <p>安装后刷新荒野放置，进入角色并使用简体中文。</p>\n      <p><b>挂机</b>　提醒默认关闭。停工或待机持续约 2 秒才提醒，手动暂停不提醒。开启后可发送测试。</p>\n      <p><b>规划</b>　点「选择项目」，选采集或制作，再改目标数量。也可以直接按升到下一级规划。</p>\n      <p><b>市场</b>　油猴版默认后台读取行情，可在市场页关闭。左一是最低卖价，右一是最高收购价，打开商品详情可补充一档量。</p>\n      <p><b>合成表</b>　搜物品并点图标，查看配方与用途。电脑悬停物品按 R 看来源，按 U 看用途。点材料继续追溯，点星标收藏。筛等级段或直接跳页，选好配方就能试算、规划或对比。</p>\n      <p><b>冒险</b>　「顺路」匹配当前工作和队列；「委托」按奖励反查居民；「送礼」比较左一成本或库存机会成本。已接交付优先预留，仓库里的物品要取出才算达标。</p>\n      <p><b>出战与刷书</b>　出战页自动检查装备、命中和四槽补给。战斗中按本页击杀与库存变化估算刷书成本；掉率是概率，不是保底。</p>\n      <p><b>售价试算</b>　点「选物品试算」，切换左一或右一，也可以改售价。总成本可以按配方、买入价或手填计算。</p>\n      <p><b>身家</b>　「角色直读」自动统计库存。「画面识别」需打开背包、未筛选的仓库和角色装备页，转移物品后请重新查看。</p>\n      <p><b>对比</b>　「最赚钱」按时薪排序。「最省钱升级」选技能和目标等级，看做到升级要花多少银币。缺价不排名。</p>\n      <button id=\"guideDemo\">体验示例</button>\n      <a href=\"https://cn.wildreachidle.com/legal/zh-Hans/rules.html\" target=\"_blank\" rel=\"noreferrer\">查看官方游戏规则<svg><use href=\"#out\"/></svg></a>\n    </div>\n  </dialog>\n  <dialog id=\"clearDialog\" aria-labelledby=\"clearTitle\">\n    <div class=\"stack\">\n      <h2 id=\"clearTitle\">确认清空？</h2>\n      <p id=\"clearMessage\"></p>\n      <div class=\"actions\"><button id=\"cancelClear\" autofocus>取消</button><button id=\"confirmClear\" class=\"primary\">确认清空</button></div>\n    </div>\n  </dialog>\n  <div id=\"toast\" role=\"status\" hidden></div>",
-":host {\n  all: initial;\n  color-scheme: dark;\n  --bg: #1d1721;\n  --card: #2b222e;\n  --field: #211b26;\n  --line: #4e3e4b;\n  --gold: #ffce82;\n  --ink: #fff1dd;\n  --muted: #c3afbb;\n  --mint: #91e2ba;\n  --red: #ffa294;\n  --pad: clamp(12px, 4vw, 18px);\n  font: 14px/1.55 \"Segoe UI\", \"Microsoft YaHei UI\", \"PingFang SC\", system-ui, sans-serif;\n  font-variant-numeric: tabular-nums;\n  background: var(--bg);\n  color: var(--ink);\n  overflow-wrap: anywhere;\n  scrollbar-width: thin;\n  scrollbar-color: #5c4a5a var(--bg);\n}\n* { box-sizing: border-box; }\n[hidden], .symbols { display: none !important; }\nbody, h1, h2, p { margin: 0; }\nbody { max-width: 540px; margin: auto; }\nsvg {\n  width: 18px;\n  height: 18px;\n  flex: none;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.8;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  pointer-events: none;\n}\nh1 { font-size: 18px; letter-spacing: .08em; white-space: nowrap; margin-right: auto; }\nh2 { font-size: 15px; letter-spacing: .025em; }\nstrong, b { font-weight: 650; }\nbutton, input, select, .button { color: inherit; font: inherit; }\nbutton, a, .switch { cursor: pointer; -webkit-tap-highlight-color: transparent; }\nbutton, a, h2, .inline, .heading, .bar, .status, .line, .switch, .actions, nav {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\nbutton, .button {\n  justify-content: center;\n  min-height: 42px;\n  padding: 7px 12px;\n  border: 1px solid #67515a;\n  border-radius: 8px;\n  background: #3b303e;\n  line-height: 1.4;\n  font-weight: 600;\n  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;\n}\nbutton:disabled { opacity: .52; cursor: default; }\nbutton:hover:not(:disabled), .button:hover { background-color: #4e3b47; border-color: #987562; }\nbutton:active:not(:disabled), .button:active { filter: brightness(.9); }\na { color: var(--gold); text-decoration: none; }\na:not(.button):hover { text-decoration: underline; }\n:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }\n.primary {\n  background: var(--gold);\n  border-color: var(--gold);\n  box-shadow: inset 0 -2px #e59c50;\n  color: #332232;\n}\n.primary:hover:not(:disabled) { background-color: #ffe0a0; border-color: #ffe0a0; }\n.link, .icon-button, nav button, .shortcut, .segmented button {\n  background: none;\n  border: 0;\n  padding: 0;\n}\n.icon-button { width: 38px; min-height: 38px; flex: none; color: var(--muted); margin-right: -7px; }\n.icon-button svg { width: 20px; height: 20px; }\n.link {\n  min-height: 36px;\n  padding: 4px 7px;\n  margin: -5px -7px -5px 0;\n  font-size: 13px;\n  color: var(--gold);\n  flex: none;\n}\nheader {\n  position: sticky;\n  top: 0;\n  z-index: 2;\n  background: var(--bg);\n  border-bottom: 1px solid var(--line);\n}\n.bar { padding: 10px var(--pad) 7px; }\n.bar img { image-rendering: pixelated; }\n.status {\n  gap: 6px;\n  font-weight: 600;\n  font-size: 12px;\n  line-height: 1.5;\n  color: var(--muted);\n  white-space: nowrap;\n}\n.status::before {\n  content: \"\";\n  width: 7px;\n  height: 7px;\n  border-radius: 50%;\n  background: currentColor;\n  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 10%, transparent);\n}\nnav { padding: 0 6px; gap: 2px; }\nnav button { min-height: 54px; flex: 1; flex-direction: column; gap: 4px; color: var(--muted); border-radius: 6px 6px 0 0; font-size: 13px; white-space: nowrap; }\nnav button[aria-selected=\"true\"] {\n  background: linear-gradient(transparent, #ffbb7013);\n  color: var(--gold);\n  box-shadow: inset 0 -2px var(--gold);\n}\nmain { padding: 14px clamp(10px, 3.4vw, 16px) 18px; }\nsection, .stack { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }\n.small-gap { gap: 7px; }\n.card, dialog {\n  border: 1px solid var(--line);\n  border-radius: 13px;\n  background-color: var(--card);\n  box-shadow: 0 3px 6px #110d151f;\n  overflow: clip;\n}\n.pad { padding: var(--pad); }\n.heading, .line, .switch { justify-content: space-between; }\n.heading > :first-child, .line > * { min-width: 0; }\n.heading > :first-child { margin-right: auto; }\nh2 svg, .shortcut svg:first-child { color: var(--gold); }\n.hint, .line > span, .metrics span, .clock, label, small { color: var(--muted); }\n.hint { font-size: 12px; line-height: 1.65; }\n.gold, .big, #guide b { color: var(--gold); }\n[data-tone=\"good\"] { color: var(--mint); }\n[data-tone=\"warn\"] { color: var(--red); }\n[data-tone=\"gold\"] { color: var(--gold); }\n.actions > * { flex: 1; }\n.divided { border-top: 1px solid var(--line); padding-top: 12px; }\n.line { font-size: 13px; }\n.line > strong { text-align: right; font-size: 14px; }\n.line > .big { font-size: 21px; line-height: 1.3; max-width: 70%; }\n.metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }\n.metrics > div + div { padding-left: 10px; border-left: 1px solid var(--line); }\n.metrics span, .metrics strong { display: block; }\n.metrics span { font-size: 12px; }\n.metrics strong { font-size: clamp(15px, 4.5vw, 18px); margin-top: 4px; line-height: 1.35; }\n.scenery {\n  padding: 17px 33% 15px var(--pad);\n  min-height: 110px;\n  display: flex;\n  flex-direction: column;\n  justify-content: center;\n  align-items: start;\n  gap: 5px;\n  background: linear-gradient(90deg, #2b2130 2%, #2b2130d9 39%, #2b213000 82%),\n    url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNjAgNTIiIHNoYXBlLXJlbmRlcmluZz0iY3Jpc3BFZGdlcyI+CiAgPGRlZnM+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9InNreSIgeDI9IjAiIHkyPSIxIj4KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iIzUwMzQ1NCIvPgogICAgICA8c3RvcCBvZmZzZXQ9Ii41MSIgc3RvcC1jb2xvcj0iI2M0NjM2NyIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNmZmJhNjQiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgICA8ZyBpZD0iZmlyIj4KICAgICAgPHBhdGggZD0iTTAgMGgxdjNoMXYyaDF2MUgydjJoMnYySDJ2MWgxdjJoMnYySDF2M0gwdi0zaC00di0yaDJ2LTJoMXYtMWgtMlY4aDJWNmgtMVY1aDFWM2gxWiIvPgogICAgPC9nPgogICAgPHBhdGggaWQ9InN0YXIiIGQ9Ik0wIDBoMXYxaDF2MUgxdjFIMFYyaC0xVjFoMVoiLz4KICA8L2RlZnM+CiAgPHBhdGggZmlsbD0idXJsKCNza3kpIiBkPSJNMCAwaDE2MHY1MkgweiIvPgogIDxnIGZpbGw9IiNmZmRkYTAiPgogICAgPHVzZSBocmVmPSIjc3RhciIgeD0iODkiIHk9IjkiLz48dXNlIGhyZWY9IiNzdGFyIiB4PSIxNDgiIHk9IjYiLz4KICAgIDxwYXRoIGQ9Ik03MCAxMmgxdjFoLTF6bTUtOGgxdjFoLTF6bTI0IDNoMXYxaC0xem05IDVoMXYxaC0xem0xNC05aDF2MWgtMXptMTggN2gxdjFoLTF6bTE0IDVoMXYxaC0xeiIvPgogIDwvZz4KICA8cGF0aCBmaWxsPSIjZjk5NzY0IiBkPSJNMTIxIDExaDEwdjFoMnYyaDJ2MmgxdjEwaC0xdjJoLTJ2MmgtMnYxaC0xMHYtMWgtMnYtMmgtMnYtMmgtMVYxNmgxdi0yaDJ2LTJoMnoiLz4KICA8cGF0aCBmaWxsPSIjZmZlMjk0IiBkPSJNMTIyIDEzaDh2MWgydjJoMXYyaDF2NmgtMXYyaC0xdjJoLTJ2MWgtOHYtMWgtMnYtMmgtMXYtMmgtMXYtNmgxdi0yaDF2LTJoMnoiLz4KICA8cGF0aCBmaWxsPSIjZTU5MDgwIiBkPSJNOTIgMTZoNXYtMWg3djFoNXYxSDkyem0zOSA0aDl2LTFoOXYxaDV2MWgtMjN6bS02MCAzaDEwdi0xaDh2MWg5djFINzF6Ii8+CiAgPHBhdGggZmlsbD0iI2ZmZDk5MCIgZD0iTTEwNiAyMmgxMXYxaC0xMXptMzItN2g4djFoLTh6bS0yIDEwaDEwdjFoLTEweiIvPgogIDxwYXRoIGZpbGw9IiM4MTUwNjYiIGQ9Ik00MCAzMmgxOHYtNGg4di0zaDZ2LTJoNHYtMmg0di0yaDZ2M2g0djNoNnYzaDV2LTNoNHYtMmg0di0zaDN2LTJoM3YtMmgzdjNoM3YzaDJ2MmgzdjJoM3YyaDR2Mmg3di00aDV2LTRoM3YtMmg1djNoN3YyOUg0MHoiLz4KICA8cGF0aCBmaWxsPSIjZWRhYzgyIiBkPSJNMTA0IDI0aDJ2LTJoM3YtMmgzdi0yaDN2LTJoM3YzaDN2M2gydjJoLTN2LTFoLTN2LTJoLTJ2MmgtNHYyaC0zdi0xeiIvPgogIDxwYXRoIGZpbGw9IiM1MTQxNWQiIGQ9Ik0zMiAzOWgyNnYtNGgxMnYtNGg5di0zaDR2LTNoNHYtM2g0djNoNHYyaDR2Mmg0djJoN3YyaDZ2Mmg3di0yaDV2LTNoNHYtMmg0di0yaDJ2LTNoM3YtMmgydi0zaDN2LTJoM3YyaDN2M2gzdjNoM3YyaDJ2MjZIMzJ6Ii8+CiAgPHBhdGggZmlsbD0iI2MzODE4NSIgZD0iTTEzNiAyNmgydi0zaDN2LTJoMnYtM2gzdi0yaDN2MmgzdjNoM3YzaC00di0yaC0ydi0xaC0ydjJoLTN2LTFoLTJ2M2gtMnYxeiIvPgogIDxwYXRoIGZpbGw9IiMzODQ1NTYiIGQ9Ik0wIDQ0aDU2di03aDMxdi0yaDd2LTJoOXYxaDV2Mmg2djJoMTB2LTJoNXYtMWg2di0yaDExdi0yaDE0djIxSDB6Ii8+CiAgPGcgZmlsbD0iIzM0NDU1NSI+CiAgICA8dXNlIGhyZWY9IiNmaXIiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDkxIDI0KSBzY2FsZSguOCkiLz4KICAgIDx1c2UgaHJlZj0iI2ZpciIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoOTggMjIpIHNjYWxlKC44KSIvPgogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxMDQgMjYpIHNjYWxlKC43KSIvPgogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxMTAgMjkpIHNjYWxlKC41KSIvPgogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxMzggMjYpIHNjYWxlKC42KSIvPgogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxNDQgMjMpIHNjYWxlKC44KSIvPgogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxNTIgMjIpIHNjYWxlKC45KSIvPgogIDwvZz4KICA8cGF0aCBmaWxsPSIjNWM2ZDc5IiBkPSJNOTUgMzhoNTR2MTBIOTV6Ii8+CiAgPHBhdGggZmlsbD0iI2M1ODU3MiIgZD0iTTExMCAzOGgyM3YxaC0yM3ptNiAyaDEzdjFoLTEzem0tMiAyaDEwdjFoLTEwem0xMSAxaDR2MWgtNHptLTYgMmg0djFoLTR6Ii8+CiAgPGcgZmlsbD0iIzIzMzQzZSI+CiAgICA8cGF0aCBkPSJNMCAzN2g3MHYtMmg5djFoNnYyaDh2MWg1djJoNnYxaDZ2Mmg0djJoMTF2LTFoNXYtMmg0di0zaDh2LTJoN3YtM2gxMXYxN0gweiIvPgogICAgPHVzZSBocmVmPSIjZmlyIiB4PSI3OSIgeT0iMjAiLz48dXNlIGhyZWY9IiNmaXIiIHg9Ijg5IiB5PSIyMyIvPjx1c2UgaHJlZj0iI2ZpciIgeD0iMTAyIiB5PSIzMCIvPgogICAgPHVzZSBocmVmPSIjZmlyIiB4PSIxNDUiIHk9IjI0Ii8+PHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxNTQgMTMpIHNjYWxlKDEuNikiLz4KICAgIDx1c2UgaHJlZj0iI2ZpciIgeD0iMTU5IiB5PSIxOCIvPgogIDwvZz4KICA8cGF0aCBmaWxsPSIjMjcyNDMzIiBkPSJNMCA0M2g3OHYyaDd2LTFoOHYxaDZ2MmgxMXYtMWgxMnYxaDh2LTJoMTV2LTJoMTV2OUgweiIvPgogIDxwYXRoIGZpbGw9IiM3ZTQ4NDciIGQ9Ik0xMjQgNDVoMTh2MWg0djFoLTI0di0xaDJ6Ii8+CiAgPHBhdGggZmlsbD0iI2ZmYmQ2OSIgZD0iTTEyOSA0NXYtMmgxdi0yaDF2LTJoMXYtMmgxdi0yaDJ2MmgxdjJoMXYyaDF2MmgxdjJ6Ii8+CiAgPHBhdGggZmlsbD0iI2JiNTg1MiIgZD0iTTEzNSAzNWg1djJoMXYyaDF2MmgxdjJoMXYyaC01di0yaC0xdi0yaC0xdi0yaC0xdi0yaC0xeiIvPgogIDxwYXRoIGZpbGw9IiM2MTM1NDciIGQ9Ik0xMzIgNDV2LTJoMXYtMmgxdi0yaDF2MmgxdjJoMXYyeiIvPgogIDxwYXRoIGZpbGw9IiNlMDZiNGYiIGQ9Ik0xMTggNDNoMXYtMmgxdi0yaDF2M2gxdjFoMXYyaC01eiIvPgogIDxwYXRoIGZpbGw9IiNmZmRlN2IiIGQ9Ik0xMTkgNDNoMXYtMWgxdjFoMXYyaC0zem0yLTZoMXYxaC0xem0tMy0yaDF2MWgtMXoiLz4KICA8cGF0aCBmaWxsPSIjZTc5MDU0IiBkPSJNMTE3IDQ1aDd2MWgtN3ptLTIgMmg2djFoLTZ6bTcgMWg0djFoLTR6Ii8+CiAgPGcgZmlsbD0iIzIwMWUyYiI+CiAgICA8dXNlIGhyZWY9IiNmaXIiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDk2IDI5KSBzY2FsZSgxLjI1KSIvPgogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxNTAgMjQpIHNjYWxlKDEuOCkiLz4KICAgIDx1c2UgaHJlZj0iI2ZpciIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMTU4IDI5KSBzY2FsZSgxLjMpIi8+CiAgPC9nPgo8L3N2Zz4K\") right bottom / cover no-repeat;\n  border-bottom: 1px solid var(--line);\n  text-shadow: 0 1px 3px #201423;\n}\n.scenery h2 { font-size: 21px; line-height: 1.35; }\n.scenery .status { font-size: 13px; }\n.scenery p { color: #f5dcca; font-size: 12px; }\n.overline, .eyebrow { color: var(--gold); font-weight: 650; font-size: 12px; letter-spacing: .06em; }\n.overline { font: 600 11px/1.6 Consolas, monospace; letter-spacing: .12em; }\n#welcome .pad > p { font-size: 13px; color: #e5d2cc; }\n#shortcuts { padding-bottom: 6px; }\n#shortcuts p { margin: 4px 0 10px; }\n.shortcut { width: 100%; min-height: 46px; border-top: 1px solid var(--line); border-radius: 0; }\n.shortcut svg:last-child { margin-left: auto; width: 16px; color: var(--muted); }\n.shortcut:hover { color: var(--gold); }\nprogress { display: block; width: 100%; height: 6px; border: 0; appearance: none; border-radius: 5px; overflow: hidden; }\nprogress::-webkit-progress-bar { background: #18131c; }\nprogress::-webkit-progress-value { background: var(--mint); border-radius: 5px; }\n#bagBar::-webkit-progress-value { background: var(--gold); }\n#bagBar[data-tone=\"warn\"]::-webkit-progress-value { background: var(--red); }\n.clock { font-family: Consolas, monospace; font-size: 13px; }\n#record .metrics + .hint, #queueItems { margin-top: -5px; }\n#notifications .heading { margin-bottom: 5px; }\n#notifications p { margin-top: 7px; }\n.switch { min-height: 43px; font-size: 14px; color: var(--ink); }\n.switch + .switch { border-top: 1px solid #463744; }\n.switch:has(:disabled) { opacity: .66; cursor: default; }\n.switch input {\n  appearance: none;\n  border: 1px solid #806b7c;\n  background: #493b4a;\n  border-radius: 12px;\n  width: 37px;\n  height: 22px;\n  margin: 0;\n  padding: 3px;\n  cursor: inherit;\n}\n.switch input::before {\n  content: \"\";\n  display: block;\n  border-radius: 50%;\n  width: 14px;\n  height: 14px;\n  background: #efe2dd;\n  transition: transform 140ms ease;\n}\n.switch input:checked { background: var(--mint); border-color: var(--mint); }\n.switch input:checked::before { background: #1e3930; transform: translateX(15px); }\n.source {\n  background: linear-gradient(112deg, #403039 0%, var(--card) 85%);\n  border-color: #715044;\n  gap: 7px;\n}\n.source h2 { margin-top: 3px; font-size: 16px; }\n#marketSync { border-top: 1px solid var(--line); padding-top: 8px; }\n#marketSync .heading { gap: 6px 14px; flex-wrap: wrap; }\n#marketSync .switch { flex: 1 1 auto; min-height: 44px; }\n#marketSync button { min-height: 44px; }\n#syncState { margin: 6px 0 2px; }\n.compact { font-size: 13px; flex: none; min-height: 40px; padding: 6px 10px; border-color: #976a50; color: var(--gold); }\n.primary.compact { background: var(--gold); color: #332232; border-color: var(--gold); }\nsummary { color: var(--gold); cursor: pointer; line-height: 1.55; font-size: 13px; font-weight: 600; padding-block: 9px; }\ndetails.pad { padding-block: 6px; }\ndetails[open] > .stack { margin-block: 6px 10px; }\nsummary:focus-visible { outline-offset: -2px; }\n.choice-row, .ingredient { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 10px; align-items: center; }\n.choice-row, #pickerRows > button, .ingredient, .leader { border-top: 1px solid var(--line); }\n.choice, .leader {\n  display: grid;\n  justify-content: stretch;\n  text-align: left;\n  padding: 10px 4px;\n  width: 100%;\n  gap: 3px;\n  border: 0;\n  border-radius: 0;\n  background: none;\n}\n.choice strong { color: var(--ink); font-size: 15px; }\n.choice small, .ingredient small { font-size: 12px; font-weight: 400; }\n.pick-button { font-size: 12px; padding-inline: 8px; min-width: 60px; }\n.pick-button[aria-pressed=\"true\"], #salePrices [aria-pressed=\"true\"] { border-color: var(--mint); color: var(--mint); background: #a3de9a0f; }\n#batchScale { align-items: end; }\n.ingredient { padding-block: 9px; font-size: 13px; grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.ingredient span { text-align: right; }\n.ingredient small { grid-column: 1 / -1; }\n#batchOffers .offer { border-radius: 6px; padding: 6px 9px; background: var(--field); min-height: 40px; font-weight: 400; }\n#batchOffers button.offer { border: 1px solid var(--line); }\n#batchOffers button.offer:hover { border-color: var(--gold); }\n#batchResults .actions > button { flex: 1; }\n#salePrices > button { padding-inline: 4px; }\n#levelPlans { border-top: 1px solid var(--line); padding-top: 7px; font-size: 13px; white-space: pre-line; }\nlabel:not(.switch) { display: grid; gap: 5px; font-size: 13px; }\n.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }\n.three { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }\ninput:not([type=\"checkbox\"]), select {\n  display: block;\n  padding: 9px 10px;\n  min-height: 40px;\n  font-size: 14px;\n  background: var(--field);\n  border: 1px solid #5c495b;\n  color: var(--ink);\n  border-radius: 7px;\n  width: 100%;\n  min-width: 0;\n  line-height: 1.4;\n  scroll-margin-top: 125px;\n}\ninput::placeholder { color: #aa97a7; }\ninput:not([type=\"checkbox\"])[aria-invalid=\"true\"] { border-color: var(--red); }\n.segmented { display: flex; gap: 4px; padding: 3px; background: var(--field); border-radius: 9px; }\n.segmented button { flex: 1; min-height: 36px; font-size: 13px; color: var(--muted); }\n.segmented [aria-pressed=\"true\"] { color: var(--gold); background: #4c3943; }\n.results { gap: 9px; border-color: #695143; }\n.results .metrics { margin-block: 4px; }\n.material { padding: 12px 0; border-top: 1px solid var(--line); }\n.material:last-child { padding-bottom: 0; }\n.material strong { flex: none; font-size: 13px; }\n.product-fields { display: grid; grid-template-columns: minmax(0, 1fr) 92px; gap: 10px; }\nselect { cursor: pointer; padding-right: 4px; }\n.material select { flex: none; width: 69px; font-size: 13px; padding-left: 6px; }\n.material .heading { gap: 5px; }\n.material [data-material-price] { margin: 0; border: 1px solid var(--line); }\n.dashed { border-style: dashed; background: transparent; color: var(--gold); }\n#quoteButtons button { display: grid; gap: 3px; font-size: 13px; padding: 8px 5px; }\n#quoteButtons strong { color: var(--gold); font-size: 17px; }\n#quoteButtons [data-quote=\"bid\"] strong { color: var(--mint); }\n#quoteButtons small { font-size: 12px; font-weight: 400; }\n.price-grid { display: grid; grid-template-columns: minmax(0,1.32fr) repeat(2,minmax(0,1fr)); gap: 4px; align-items: center; }\n.column-labels { font-size: 12px; color: var(--muted); margin-top: 2px; }\n.column-labels span:not(:first-child) { text-align: center; }\n.price-row, .stock-row { padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 13px; }\n.price-row:first-child, .stock-row:first-child { border-top: 1px solid var(--line); }\n.price-row button {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 1px;\n  color: var(--gold);\n  padding: 5px 3px;\n  min-height: 45px;\n  font-size: 14px;\n  border: 1px solid var(--line);\n  background: var(--field);\n}\n.price-row button:last-child { color: var(--mint); }\n.price-row button:disabled { background: none; border-color: transparent; color: var(--muted); }\n.price-row .link, .stock-row .link {\n  display: block;\n  min-height: 30px;\n  width: 100%;\n  text-align: left;\n  font-size: 13px;\n  color: var(--ink);\n  background: transparent;\n  border: 0;\n  padding: 0;\n  margin: 0;\n}\n.price-row small, .stock-row small, .stock-sources small { font-size: 11px; display: block; font-weight: 400; }\n.price-row > div { padding-right: 2px; }\n.price-row strong, .stock-row b { font-weight: 600; }\n.price-row .muted { color: var(--muted); }\n.balance h2 { color: var(--gold); font-size: 26px; letter-spacing: 0; }\n.balance { min-height: 122px; }\n.stock-sources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }\n.stock-sources > div { padding: 8px 10px; background: var(--field); border-radius: 8px; font-size: 13px; }\n.stock-sources .status { color: var(--ink); justify-content: space-between; }\n.stock-sources .status::before { display: none; }\n.stock-row .line { align-items: start; }\n.stock-row .line > div:last-child { text-align: right; flex-shrink: 0; max-width: 46%; }\n.stock-row > small { margin-top: 4px; }\n.rank-card { gap: 8px; }\n.rank-card.winner { border-color: #ac8153; background: linear-gradient(112deg, #423139, var(--card) 78%); }\n.rank-card h2 { display: block; }\n.rank-card .line .big { font-size: 19px; }\n.rank-card .actions { gap: 12px; justify-content: flex-end; flex-wrap: wrap; }\n.rank-card .actions button { flex: none; }\n.rank-card .actions .remove-option { color: var(--muted); }\n.rank-card .actions > :first-child { margin-right: auto; }\n#rankPane .fields:has(#levelGoal[hidden] + #xpGoal[hidden]) label:nth-child(3) { grid-column: var(--rank-price-column, 1 / -1); }\n#rankLinks { justify-content: space-between; }\n#rankLinks > button { flex: none; margin: 0; padding: 0; }\n.leader { grid-template-columns: minmax(3em, auto) minmax(0, 1fr) auto; gap: 10px; font-size: 13px; }\n.leader b { color: var(--muted); }\n.leader strong { text-align: right; }\n.empty-note { padding: 20px 10px; text-align: center; color: var(--muted); font-size: 13px; background: var(--field); border-radius: 8px; }\n#recipeCard { container: atlas / inline-size; }\n#atlasLayout { align-items: start; }\n#atlasLayout[data-detail] #atlasIndex { display: none; }\n#atlasIndex { container: shelf / inline-size; }\n#atlasIndex .fields, #giftFilters, #adventureFilter { gap: 6px; }\n#atlasUsesFilter { grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }\n#atlasScope { width: auto; }\n#recipeLevel { width: auto; max-width: 48%; }\n#recipeHint { font-size: 12px; }\n#atlasHelp { text-align: center; }\nkbd { padding: 1px 5px; font-family: inherit; font-size: 12px; font-weight: 600; line-height: 1.2; color: var(--gold); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; }\n.atlas-grid, .flow-inputs { display: grid; gap: 6px; grid-template-columns: repeat(4, minmax(0, 1fr)); }\n.atlas-grid > :not(.item-tile) { grid-column: 1 / -1; }\n.item-tile {\n  position: relative;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  min-width: 0;\n  padding: 8px 3px 6px;\n  font-size: 13px;\n  font-weight: 600;\n  line-height: 1.27;\n  background: linear-gradient(155deg, #ffffff08, transparent 70%), var(--field);\n  border-color: var(--line);\n  box-shadow: inset 0 1px #ffffff09, inset 0 -2px #0002;\n}\n.item-tile[aria-current], .item-tile:hover:not(:disabled) { border-color: var(--gold); box-shadow: inset 0 0 0 1px #efc77533; }\n.item-tile[aria-current] { background: color-mix(in srgb, var(--gold) 11%, var(--field)); }\n.item-emblem {\n  --tint: var(--gold);\n  position: relative;\n  display: grid;\n  place-items: center;\n  flex: none;\n  width: 36px;\n  height: 36px;\n  border: 1px solid color-mix(in srgb, var(--tint) 28%, var(--line));\n  border-radius: 9px;\n  background: radial-gradient(ellipse at 50% 75%, color-mix(in srgb, var(--tint) 18%, transparent), transparent 90%), #120f183b;\n  box-shadow: inset 0 2px 5px #10081152;\n  font-size: 17px;\n  color: var(--tint);\n}\n.item-emblem[data-hue=\"mint\"] { --tint: var(--mint); }\n.item-emblem[data-hue=\"sky\"] { --tint: #9fd5f9; }\n.item-emblem[data-hue=\"rose\"] { --tint: #ffa694; }\n.item-emblem[data-hue=\"lilac\"] { --tint: #d6b2ff; }\n.item-emblem svg { width: 25px; height: 25px; stroke-width: 1.55; color: inherit; filter: drop-shadow(0 2px 1px #1509148f); }\n.item-emblem img { width: 30px; height: 30px; object-fit: contain; image-rendering: pixelated; }\n.item-emblem b {\n  position: absolute;\n  bottom: -4px;\n  right: -8px;\n  min-width: 18px;\n  padding: 0 3px;\n  background: #160f1aeb;\n  color: #fff2d8;\n  border: 1px solid var(--line);\n  font-size: 12px;\n  line-height: 1.3;\n  border-radius: 5px;\n}\n.tile-star { position: absolute; right: 3px; top: 1px; color: var(--gold); font-size: 12px; text-shadow: 0 1px 3px #1d0f1a; }\n.tile-title { margin-top: 2px; max-width: 100%; }\n.item-tile small { margin-top: auto; font-weight: 400; font-size: 11.5px; }\n.item-tile[data-supply=\"missing\"] small { color: var(--red); }\n.item-tile[data-supply=\"ready\"] small { color: var(--mint); }\n.atlas-pager { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px; text-align: center; align-items: center; }\n.atlas-pager button { min-width: 44px; }\n#atlasPager button { font-size: 22px; line-height: 1; }\n.atlas-pager select { text-align: center; font-variant-numeric: tabular-nums; }\n.atlas-trail { gap: 5px; }\n.atlas-trail .link { margin-inline: 0; padding-inline: 2px; }\n.atlas-trail .link:first-child { flex-shrink: 1; text-align: left; justify-content: start; }\n.atlas-star[aria-pressed=\"true\"], #wr-panel .atlas-star[aria-pressed=\"true\"] { color: var(--gold); border-color: var(--gold); }\n.atlas-hero, .atlas-formula, .atlas-relations {\n  padding: 11px;\n  border: 1px solid var(--line);\n  border-radius: 10px;\n  background-color: color-mix(in srgb, var(--field) 46%, transparent);\n}\n.atlas-hero { background: linear-gradient(115deg, #e9a95f14, transparent 72%), var(--field); border-color: color-mix(in srgb, var(--gold) 23%, var(--line)); }\n.atlas-hero h2 { font-size: 17px; color: var(--gold); }\n.atlas-prices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding-block: 4px; }\n.atlas-prices > div { display: grid; gap: 2px; text-align: center; }\n.atlas-prices > div + div { border-left: 1px solid var(--line); }\n.atlas-prices strong { font-size: 16px; }\n.atlas-prices > :first-child strong { color: var(--gold); }\n.atlas-prices > :nth-child(2) strong { color: var(--mint); }\n.atlas-formula .heading { font-size: 13px; flex-wrap: wrap; }\n.recipe-flow { display: grid; grid-template-columns: minmax(0, 1fr) 23px minmax(60px, 24%); align-items: center; gap: 5px; }\n.flow-inputs { grid-template-columns: repeat(auto-fit, minmax(min(64px, 100%), 1fr)); }\n.flow-arrow { color: var(--gold); font-size: 22px; text-align: center; }\n.recipe-flow > .item-tile { background-color: color-mix(in srgb, var(--gold) 9%, var(--field)); border-color: color-mix(in srgb, var(--gold) 48%, var(--line)); }\n.recipe-flow .item-tile { min-height: 90px; }\n.atlas-formula .actions, .travel-card .actions { gap: 6px; flex-wrap: wrap; }\n.atlas-formula .actions > button, .travel-card .actions > button { flex: 1 0 auto; min-width: 0; padding-inline: 6px; }\n.atlas-tags { display: flex; flex-wrap: wrap; gap: 6px; }\n.journal-tag { padding: 4px 9px; font-size: 13px; color: var(--mint); background: var(--field); border-color: var(--line); }\n.atlas-related { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; font-size: 13px; text-align: left; padding: 8px; background: var(--field); border-color: var(--line); }\n.choice-row .atlas-related { flex-wrap: nowrap; justify-content: flex-start; border: 0; background: transparent; padding-inline: 0; }\n.atlas-related small, .travel-line small { display: block; font-weight: 400; font-size: 12px; }\n.route-alert {\n  padding: 10px 12px;\n  text-align: left;\n  justify-content: flex-start;\n  white-space: pre-line;\n  border: 1px solid color-mix(in srgb, var(--mint) 32%, var(--line));\n  background: linear-gradient(100deg, #72c5a21a, transparent), var(--field);\n  color: var(--mint);\n  font-size: 13px;\n  line-height: 1.65;\n}\n#adventureNav { border: 1px solid var(--line); }\n#adventureNav button { min-height: 40px; }\n#adventureTools { container: travel / inline-size; background: linear-gradient(135deg, #ffce8209, transparent 55%), var(--card); }\n#adventureFilter { grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); }\n@container travel (max-width: 350px) {\n  #adventureFilter { grid-template-columns: minmax(0, 1fr); }\n}\n#adventureBody { align-items: start; }\n.travel-card { min-width: 0; }\n.travel-card .heading { flex-wrap: wrap; }\n.travel-card .heading > small { font-size: 13px; }\n.travel-card > .link { margin: 0; padding: 2px 0; justify-self: start; text-align: left; }\n.travel-line { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 13px; padding-block: 3px; }\n.travel-line + .travel-line { border-top: 1px solid var(--line); padding-top: 8px; }\n.travel-line > * { min-width: 0; }\n.travel-line > :nth-child(2) { flex: none; max-width: 46%; text-align: right; }\n.travel-line small { margin-top: 2px; line-height: 1.6; }\n.travel-line .link, .ingredient .link { display: block; text-align: left; padding-inline: 0; margin-inline: 0; max-width: 100%; white-space: normal; }\n.travel-line > .link:nth-child(2) { text-align: right; max-width: 55%; }\n.travel-label { padding-inline: 4px; color: var(--gold); }\n@container atlas (min-width: 620px) {\n  #atlasLayout[data-detail] { grid-template-columns: minmax(264px, .91fr) minmax(0, 1.15fr); gap: 18px; }\n  #atlasLayout[data-detail] #atlasIndex { display: grid; }\n}\n@container shelf (max-width: 279px) {\n  .atlas-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }\n}\n@container shelf (min-width: 530px) {\n  .atlas-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }\n  .item-tile { padding-block: 12px; }\n}\n@container atlas (max-width: 300px) {\n  .atlas-hero, .atlas-formula, .atlas-relations { padding: 8px; }\n  .atlas-hero h2 { font-size: 15px; }\n  .recipe-flow { grid-template-columns: minmax(0, 1fr) 17px 60px; gap: 3px; }\n  .flow-inputs { grid-template-columns: repeat(auto-fit, minmax(min(60px, 100%), 1fr)); gap: 4px; }\n  .item-tile { font-size: 12px; }\n  .flow-arrow { font-size: 17px; }\n}\n#guide .stack { gap: 10px; }\ndialog { padding: var(--pad); color: var(--ink); width: min(90vw, 430px); overflow: auto; font-size: 13px; }\ndialog .heading { margin-bottom: 12px; }\ndialog a { justify-content: center; min-height: 38px; }\ndialog::backdrop { background: #0e0914b0; }\n#picker[open] { display: grid; grid-template-rows: auto auto minmax(0, 1fr); max-height: min(85dvh, 660px); width: min(94vw, 460px); }\n#pickerList { min-height: 0; margin-top: 12px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }\n#pickerMore { width: 100%; }\n#pickerList .choice:focus-visible { outline-offset: -2px; }\n#toast {\n  position: fixed;\n  z-index: 3;\n  bottom: 18px;\n  left: 50%;\n  transform: translateX(-50%);\n  width: max-content;\n  max-width: 90vw;\n  padding: 10px 16px;\n  border-radius: 10px;\n  box-shadow: 0 4px 20px #180f1fcc;\n  color: #2b2028;\n  background: #ffe5b6;\n  font-size: 13px;\n  font-weight: 600;\n  pointer-events: none;\n}\n@media (max-width: 340px) {\n  .bar, nav button { gap: 4px; }\n  h1 { font-size: 16px; }\n  .bar img { width: 26px; height: 26px; }\n  .metrics { gap: 5px; }\n  .metrics > div + div { padding-left: 6px; }\n  .metrics span { font-size: 11px; }\n  .scenery { padding-right: 27%; }\n  .scenery h2 { font-size: 19px; }\n  .price-row button { font-size: 13px; }\n  .material .heading { flex-wrap: wrap; }\n  .material .heading input { flex: 1; min-width: 74px; }\n  .material .heading select { width: 61px; }\n  .material strong { font-size: 12px; }\n  .stock-sources > div { padding: 7px; }\n}\n@media (max-width: 290px) {\n  nav button { flex-direction: column; gap: 2px; font-size: 12px; padding: 6px 0; }\n  .bar img { display: none; }\n  .metrics strong { font-size: 14px; }\n  .actions { flex-direction: column; align-items: stretch; }\n  .heading { flex-wrap: wrap; }\n}\n@media (prefers-reduced-motion: reduce) {\n  *, *::before { transition: none !important; }\n}\n:host {\n  position: fixed;\n  z-index: 2147483600;\n  inset: 0 0 auto auto;\n  width: 0;\n  height: 0;\n  isolation: isolate;\n  --wr-vh: 100vh;\n  --wr-y: 0px;\n  --edge: clamp(5px, 1.2vw, 14px);\n  --safe-top: max(var(--edge), env(safe-area-inset-top, 0px));\n  --safe-bottom: max(var(--edge), env(safe-area-inset-bottom, 0px));\n  --safe-left: max(var(--edge), env(safe-area-inset-left, 0px));\n  --safe-right: max(var(--edge), env(safe-area-inset-right, 0px));\n  --free-space: calc(var(--wr-vh) - var(--safe-top) - var(--safe-bottom));\n  --panel-width: min(402px, 100vw - var(--safe-left) - var(--safe-right));\n  --pad: clamp(12px, 4vw, 16px);\n  -webkit-text-size-adjust: 100%;\n  text-size-adjust: 100%;\n}\n@supports (height: 100dvh) { :host { --wr-vh: 100dvh; } }\n#wr-launcher, #wr-panel {\n  position: fixed;\n  right: var(--safe-right);\n  pointer-events: auto;\n  box-shadow: 0 12px 42px #0f081766, 0 3px 9px #120c1680;\n}\n:host([data-side=\"left\"]) :is(#wr-launcher, #wr-panel) { right: auto; left: var(--safe-left); }\n#wr-launcher {\n  top: clamp(var(--wr-y) + var(--safe-top) + 38px, var(--anchor, var(--wr-y) + var(--wr-vh) * .75), var(--wr-y) + var(--wr-vh) - var(--safe-bottom) - 38px);\n  transform: translateY(-50%);\n  touch-action: none;\n  -webkit-user-select: none;\n  user-select: none;\n  -webkit-touch-callout: none;\n  flex-direction: column;\n  padding: 9px 6px;\n  gap: 4px;\n  background: #302431;\n  border-color: #a57a50;\n  border-radius: 13px;\n  color: var(--gold);\n  font-size: 13px;\n  letter-spacing: 1px;\n  min-width: 46px;\n}\n#wr-launcher:hover { background: #50353d; border-color: var(--gold); }\n#wr-launcher img { width: 28px; height: 28px; image-rendering: pixelated; pointer-events: none; }\n#wr-panel {\n  top: calc(var(--wr-y) + var(--safe-top));\n  height: var(--free-space);\n  max-height: 870px;\n  width: var(--panel-width);\n  background: var(--bg);\n  overflow: hidden auto;\n  -webkit-user-select: text;\n  user-select: text;\n  overscroll-behavior: contain;\n  scrollbar-width: thin;\n  scrollbar-color: #6f5364 transparent;\n  scroll-padding-top: 115px;\n  border: 1px solid #79565a;\n  border-radius: 15px;\n}\n#wr-panel .bar { gap: 4px; }\n#wr-panel .icon-button { margin-right: -3px; }\n#wr-panel .bar img { margin-right: 4px; }\n#wr-panel main { padding-inline: 12px; }\n#wr-panel :is(input, select) { scroll-margin-top: 10px; }\n#wr-panel :is(button, .button, .switch) { touch-action: manipulation; }\n#wr-panel dialog {\n  max-height: var(--free-space);\n  top: var(--wr-y);\n  overscroll-behavior: contain;\n}\n#wr-panel #picker { max-height: min(var(--free-space), 660px); }\n#wr-panel #toast {\n  left: var(--toast-x, 50vw);\n  top: var(--toast-y, 75vh);\n  bottom: auto;\n  transform: translate(-50%, -100%);\n  max-width: calc(var(--panel-width) - 30px);\n}\n#wr-panel[data-wr-narrow] .bar { gap: 2px; padding-inline: 9px; }\n#wr-panel[data-wr-narrow] .bar img { display: none; }\n#wr-panel[data-wr-narrow] .bar h1 { font-size: 16px; letter-spacing: .03em; }\n#wr-panel[data-wr-narrow] .bar:has(#exitDemo:not([hidden])) #connection { display: none; }\n#wr-panel[data-wr-narrow] .material .heading { flex-wrap: wrap; }\n#wr-panel[data-wr-narrow] .material .heading input { flex: 1; min-width: 75px; }\n#wr-panel[data-wr-narrow] .material .heading strong { font-size: 12px; max-width: 40%; }\n#wr-panel[data-wr-narrow] .stock-sources > div { padding-inline: 7px; }\n#wr-panel[data-wr-narrow] nav button { font-size: 12px; }\n@media (pointer: coarse), (max-width: 700px), (max-height: 500px) {\n  #wr-panel :is(button, .button, .switch, summary) { min-height: 44px; }\n  #wr-panel .icon-button { width: 44px; margin-right: 0; }\n  #wr-panel .link { min-width: 44px; }\n  #wr-panel .bar { padding-block: 3px; }\n  #wr-panel :is(input:not([type=\"checkbox\"]), select) { font-size: 16px; min-height: 44px; padding-inline: 7px; }\n  #wr-panel .material select { width: 74px; padding-inline: 3px; }\n  #wr-panel .material .heading { gap: 4px; }\n  #wr-panel .switch input { flex-shrink: 0; }\n  #wr-panel nav button { min-height: 52px; }\n  #wr-panel .hint { font-size: 13px; }\n  #wr-panel .rank-card .actions { gap: 5px; }\n  #wr-panel .fields > label { min-width: 0; }\n}\n#wr-panel[data-wr-short] { scroll-padding-top: 92px; }\n#wr-panel[data-wr-short] .bar { padding-block: 0; }\n#wr-panel[data-wr-short] nav button { min-height: 44px; }\n#wr-panel[data-wr-short] nav svg { display: none; }\n#wr-panel[data-wr-tiny] { scroll-padding-top: 48px; }\n#wr-panel[data-wr-tiny] header { display: flex; align-items: center; }\n#wr-panel[data-wr-tiny] .bar { order: 1; padding: 0; }\n#wr-panel[data-wr-tiny] .bar > :not(#collapse) { display: none; }\n#wr-panel[data-wr-tiny] nav { flex: 1; padding: 0; gap: 0; }\n@media (max-width: 315px) {\n  #wr-panel .bar { flex-wrap: wrap; }\n  #wr-panel .status { white-space: normal; }\n}\n:host {\n  --bg: var(--ui-window, #291f28);\n  --card: var(--ui-block, #32252e);\n  --field: var(--ui-input, #1c141b);\n  --line: var(--ui-border, #59463f);\n  --ink: var(--ui-text, #f5e1c6);\n  --muted: var(--ui-text-soft, #c3ae98);\n  --gold: var(--ui-accent, #ddb96d);\n  --mint: var(--up, #b0e888);\n  --red: var(--bad-on-wood, #ff9876);\n  --wood: var(--ui-btn, #503c32);\n  --panel-width: min(522px, 100vw - var(--safe-left) - var(--safe-right));\n  font-family: Cubic11, \"Microsoft YaHei UI\", \"PingFang SC\", sans-serif;\n}\n:host([data-variant=\"native\"]) #wr-panel {\n  right: auto;\n  top: calc(var(--wr-y) + var(--safe-top) + max(0px, (var(--free-space) - 800px) / 2));\n  left: calc(var(--safe-left) + (100vw - var(--safe-left) - var(--safe-right) - var(--panel-width)) / 2);\n  max-height: 800px;\n  border: 2px solid var(--line);\n  border-radius: 3px;\n  box-shadow: inset 0 0 0 1px #190f18, 0 5px 0 #170d14a8, 0 12px 50px #10091275;\n  scrollbar-color: var(--wood) var(--field);\n}\n:host([data-variant=\"native\"]) #wr-panel[data-wr-aligned] {\n  --panel-width: var(--board-width);\n  top: var(--board-top);\n  left: var(--board-left);\n  height: var(--board-height);\n  max-height: none;\n  box-shadow: inset 0 0 0 1px #190f18;\n}\n#wr-launcher { background: var(--card); border: 2px solid var(--wood); border-radius: 4px; }\n#wr-panel main { max-width: 1040px; margin-inline: auto; container: pages / inline-size; }\n#wr-panel .bar { background: var(--card); padding-block: 4px; border-bottom: 1px solid var(--line); }\n#wr-panel h1 { color: var(--gold); font-size: 17px; }\n#wr-panel #collapse { color: var(--gold); }\n#wr-panel nav { background: var(--field); padding: 0; gap: 0; }\n#wr-panel nav button { min-height: 46px; flex-direction: row; gap: 6px; border-radius: 0; }\n#wr-panel nav button + button { border-left: 1px solid var(--line); }\n#wr-panel nav button[aria-selected=\"true\"] { background: var(--wood); color: var(--ink); }\n#wr-panel[data-wr-narrow] nav svg { display: none; }\n.card, .segmented, .stock-sources > div, .empty-note, dialog, #toast, button, .button,\ninput:not([type=\"checkbox\"]), select { border-radius: 2px; box-shadow: none; }\n.card, .switch + .switch, input:not([type=\"checkbox\"]), select { border-color: var(--line); }\n.stack, section { gap: 10px; }\n.stack.small-gap, .source { gap: 6px; }\n.source, .rank-card.winner, .results {\n  background: var(--card);\n  border-color: var(--wood);\n  box-shadow: inset 3px 0 var(--gold);\n}\nbutton:not(.link, .icon-button, .shortcut, .primary, .choice, .leader, .offer, .item-tile, .atlas-related, .journal-tag, .route-alert, nav button, .segmented button, .price-row button) {\n  background: var(--wood);\n  color: var(--ink);\n  border-color: var(--line);\n  box-shadow: inset 0 1px #ffffff15, inset 0 -2px #170f1880;\n}\nbutton:not(.primary, :disabled):hover { background-color: var(--wood); filter: brightness(1.12); }\n.primary { color: #271822; background: var(--gold); border-color: var(--gold); }\n.segmented [aria-pressed=\"true\"] { background: var(--wood); color: var(--ink); }\n#wr-panel .pick-button[aria-pressed=\"true\"], #wr-panel #salePrices [aria-pressed=\"true\"] { color: var(--mint); border-color: currentColor; }\n.scenery { min-height: 96px; border-top: 2px solid var(--wood); }\n.scenery h2, .scenery .eyebrow { color: #ffe3b3; }\nprogress { border-radius: 1px; }\nprogress::-moz-progress-bar { background: var(--mint); }\n@container pages (min-width: 680px) {\n  section { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }\n  #watchPane > :is(#welcome, #overview), #planPane .source, #recipeCard, #batchEditor,\n  #salePane > :is(.source, .segmented, #bookCard), #worthPane > :last-child, #rankRows { grid-column: 1 / -1; }\n  #rankRows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }\n  #adventurePane > *, #routeAlert { grid-column: 1 / -1; }\n  #adventureBody { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n  #adventureBody > :not(article), #adventureBody > :only-child { grid-column: 1 / -1; }\n  #rankPane > .hint, #rankMore, #rankRows .empty-note, #recipeRows .empty-note,\n  #rankPane:has(#skillLeaders[hidden]) > .source { grid-column: 1 / -1; }\n  #rankPane:has(#skillLeaders[hidden]) .fields { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); --rank-price-column: auto; }\n  .scenery { padding-block: 12px; }\n}",
+function createPanelLayout(sheet, scheduleFit, close) {
+  const bar = sheet.querySelector(".bar");
+  const back = document.createElement("button");
+  back.id = "wr-back";
+  back.className = "link";
+  back.textContent = "‹ 返回";
+  back.addEventListener("click", close);
+  bar.prepend(back);
+  const reset = document.createElement("button");
+  reset.className = "link";
+  reset.id = "wr-reset";
+  reset.textContent = "复位";
+  reset.title = "恢复默认大小和位置";
+  bar.querySelector("#helpOpen").before(reset);
+  const grip = document.createElement("div");
+  grip.id = "wr-resize";
+  grip.title = "拖动调整大小";
+  sheet.append(grip);
+
+  let saved = GM_getValue("desktopBounds", null);
+  let drag;
+  const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+  function fit(offset, height) {
+    const rail = Array.from(document.querySelectorAll(".rail-phone")).find(visibleGameEntry);
+    const head = Array.from(document.querySelectorAll(".board-head-phone")).find(visibleGameEntry);
+    const phone = Boolean(head || rail);
+    sheet.toggleAttribute("data-wr-phone", phone);
+    const width = window.innerWidth;
+    let box;
+    if (phone) {
+      const board = head?.closest(".board")?.getBoundingClientRect();
+      const bottom = Math.min(offset + height, board?.bottom ?? Infinity, rail?.getBoundingClientRect().top ?? Infinity);
+      const top = Math.max(offset, board?.top ?? 0);
+      box = { top, left: 0, width, height: Math.max(0, bottom - top) };
+    } else {
+      const w = clamp(saved?.width ?? 780, 380, width - 16);
+      const h = clamp(saved?.height ?? 800, 310, height - 16);
+      box = {
+        width: w, height: h,
+        left: clamp(saved?.left ?? (width - w) / 2, 8, width - w - 8),
+        top: clamp(saved?.top ?? offset + (height - h) / 2, offset + 8, offset + height - h - 8)
+      };
+    }
+    reset.hidden = phone || !saved;
+    for (const [key, value] of Object.entries(box)) sheet.style.setProperty("--board-" + key, value + "px");
+  }
+
+  for (const handle of [bar, grip]) {
+    handle.addEventListener("pointerdown", event => {
+      if (sheet.hasAttribute("data-wr-phone") || !event.isPrimary || event.button !== 0 || event.target.closest("button")) return;
+      const { left, top, width, height } = sheet.getBoundingClientRect();
+      drag = { left, top, width, height, x: event.clientX, y: event.clientY };
+      handle.setPointerCapture(event.pointerId);
+      event.preventDefault();
+    });
+    handle.addEventListener("pointermove", event => {
+      if (!drag || !handle.hasPointerCapture(event.pointerId)) return;
+      const { left, top, width, height, x, y } = drag;
+      const dx = event.clientX - x;
+      const dy = event.clientY - y;
+      saved = handle === bar ? { left: left + dx, top: top + dy, width, height } :
+        { left, top, width: Math.min(width + dx, innerWidth - left - 8), height: Math.min(height + dy, innerHeight - top - 8) };
+      scheduleFit();
+    });
+    handle.addEventListener("lostpointercapture", event => {
+      if (!drag || event.target !== handle) return;
+      drag = null;
+      if (!saved) return;
+      fit(0, innerHeight);
+      const { left, top, width, height } = sheet.getBoundingClientRect();
+      saved = { left, top, width, height };
+      GM_setValue("desktopBounds", saved);
+    });
+  }
+  reset.addEventListener("click", () => {
+    saved = null;
+    GM_setValue("desktopBounds", null);
+    scheduleFit();
+  });
+  return fit;
+}
+
+const platform = createUserscriptPanel("<svg class=\"symbols\" aria-hidden=\"true\" xmlns=\"http://www.w3.org/2000/svg\">\n    <symbol id=\"fire\" viewBox=\"0 0 24 24\"><path d=\"M12 2c1 6-6 7-4 12-2-1-3-3-3-4-5 12 14 17 15 5 .4-5-3-10-8-13Z\"/><path d=\"M10 21c-2-4 2-5 3-8 3 3 3 6 1 8\"/></symbol>\n    <symbol id=\"route\" viewBox=\"0 0 24 24\"><path d=\"m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2ZM9 3v16m6-14v16\"/></symbol>\n    <symbol id=\"hammer\" viewBox=\"0 0 24 24\"><path d=\"m14 11-9 10-3-3 10-9m-3-3 4-4 5 2 4 4-4 4-4-4-2 1Z\"/></symbol>\n    <symbol id=\"coins\" viewBox=\"0 0 24 24\"><ellipse cx=\"9\" cy=\"6\" rx=\"7\" ry=\"3\"/><path d=\"M2 6v4c0 2 3 3 6 3m8-7v3M2 10v4c0 2 2 3 5 3\"/><circle cx=\"16\" cy=\"15.5\" r=\"6\"/><path d=\"M16 14v3\"/></symbol>\n    <symbol id=\"bell\" viewBox=\"0 0 24 24\"><path d=\"M5 9a7 7 0 1 1 14 0v4l2 4H3l2-4zm5 11q2 3 4 0\"/></symbol>\n    <symbol id=\"bag\" viewBox=\"0 0 24 24\"><path d=\"M9 5V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1m-5 0h4a6 6 0 0 1 6 6v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-9a6 6 0 0 1 6-6ZM8 21v-7h8v7m-6-11h4\"/></symbol>\n    <symbol id=\"help\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M9 9a3 3 0 1 1 5 2.2c-1 .7-2 1-2 2.3M12 17h.01\"/></symbol>\n    <symbol id=\"arrow\" viewBox=\"0 0 24 24\"><path d=\"M4 12h16m-6-6 6 6-6 6\"/></symbol>\n    <symbol id=\"out\" viewBox=\"0 0 24 24\"><path d=\"M5 19 19 5M8 5h11v11\"/></symbol>\n    <symbol id=\"close\" viewBox=\"0 0 24 24\"><path d=\"m6 6 12 12M18 6 6 18\"/></symbol>\n    <symbol id=\"watch\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"14\" r=\"8\"/><path d=\"M12 10v4l3 1M10 2h4m-2 0v4m7 2 2-2\"/></symbol>\n    <symbol id=\"plus\" viewBox=\"0 0 24 24\"><path d=\"M4 12h16M12 4v16\"/></symbol>\n    <symbol id=\"rank\" viewBox=\"0 0 24 24\"><path d=\"M3 20h18M5 16v-5h3v5m3 0V5h3v11m3 0V8h3v8\"/></symbol>\n    <symbol id=\"compass\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"m16 8-2.5 5.5L8 16l2.5-5.5ZM12 1v3m0 16v3M1 12h3m16 0h3\"/></symbol>\n  </svg>\n  <header>\n    <div class=\"bar\">\n      <img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAABqklEQVR42mNkwAHUJJT+MwwicOvFPUZs4kwMQxwMeQ+w4Eo2odrmg8qhqxkY/mNLTqNJaKABIzHJxkGMA84+8OoH1R3RUosoYGqaCRd+q6+eHC2FBmcphAvQOtkwaNkixJcjKbp2mGDSGk1CQ6IUolpSQQZIyYYogJSc1CNOjCahwVkKIVdY1AM/R2NgtCLDBVxmZWIV35M2HcGeyY5Qn044OX1edAjO5jVhxGrOaBIa0kkIOdlkHroAZ0+3M8CqBldyMjfGnlROnkWUhOYMP0ZLoaGVhMyNf2CNSlzJBkVv2Uw428gH0aaajiM5oZRaSEmrWgApTO9yIdQYf0OI7x9NQkOgFEJONsjJAxdATjbIAKWkwlHxVeNIfiju2XJytBQa/D0yp7kVWBWdwxF9xABcSQLZTGQ1xNj1Yf3+0SQ0OJOQQKAj2Qa9uXAPzhYxUCLbnLQiSzh7Vt/x0SQ0PJrTuJIHsjglyQk52ZCanEaT0KAqhf4oytPN4qpF0WTr7bJtG01CgycJMeCYZqVncsKVtNriliKKy/sPGUanWQd9Ehpd7DGahEgHANtakCKSj5PQAAAAAElFTkSuQmCC\" alt=\"\" width=\"32\" height=\"32\">\n      <h1>荒野手札</h1>\n      <span id=\"connection\" class=\"status\" role=\"status\">连接中</span>\n      <button class=\"link\" id=\"exitDemo\" hidden>退出示例</button>\n      <button id=\"helpOpen\" class=\"icon-button\" aria-label=\"使用说明\" title=\"使用说明\"><svg><use href=\"#help\"/></svg></button>\n      <button id=\"collapse\" class=\"icon-button\" aria-label=\"收起手札\" title=\"收起手札（Esc）\" hidden><svg><use href=\"#close\"/></svg></button>\n    </div>\n    <nav role=\"tablist\" aria-label=\"助手工具\">\n      <button role=\"tab\" id=\"tab-watch\" aria-controls=\"watchPane\" aria-selected=\"true\"><svg><use href=\"#fire\"/></svg>挂机</button>\n      <button role=\"tab\" id=\"tab-plan\" aria-controls=\"planPane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#route\"/></svg>规划</button>\n      <button role=\"tab\" id=\"tab-batch\" aria-controls=\"batchPane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#hammer\"/></svg>合成表</button>\n      <button role=\"tab\" id=\"tab-sale\" aria-controls=\"salePane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#coins\"/></svg>市场</button>\n      <button role=\"tab\" id=\"tab-worth\" aria-controls=\"worthPane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#bag\"/></svg>身家</button>\n      <button role=\"tab\" id=\"tab-rank\" aria-controls=\"rankPane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#rank\"/></svg>对比</button>\n      <button role=\"tab\" id=\"tab-adventure\" aria-controls=\"adventurePane\" aria-selected=\"false\" tabindex=\"-1\"><svg><use href=\"#compass\"/></svg>冒险</button>\n    </nav>\n  </header>\n  <main>\n    <section role=\"tabpanel\" id=\"watchPane\" aria-labelledby=\"tab-watch\">\n      <article id=\"welcome\" class=\"card\">\n        <div class=\"scenery\">\n          <span class=\"overline\">WILDREACH IDLE</span>\n          <h2 id=\"welcomeTitle\">正在寻找游戏</h2>\n        </div>\n        <div class=\"pad stack\">\n          <p id=\"welcomeHint\">切换到游戏标签页，助手就会自动连接。</p>\n          <div class=\"actions\">\n            <a href=\"https://cn.wildreachidle.com/\" target=\"_blank\" rel=\"noreferrer\" class=\"button primary\" id=\"openGame\">打开游戏<svg><use href=\"#out\"/></svg></a>\n            <button id=\"enterDemo\">体验示例</button>\n          </div>\n        </div>\n      </article>\n      <article id=\"overview\" class=\"card\" hidden>\n        <div class=\"scenery\">\n          <span class=\"status\" id=\"jobState\"></span>\n          <h2 id=\"jobName\"></h2>\n          <p id=\"skill\"></p>\n        </div>\n        <div class=\"pad stack\">\n          <p id=\"jobNote\" class=\"hint\" hidden></p>\n          <div class=\"stack small-gap\" id=\"step\">\n            <div class=\"line\"><span>单次进度</span><strong id=\"stepTime\"></strong></div>\n            <progress id=\"stepBar\" aria-label=\"单次工作进度\" max=\"1\"></progress>\n          </div>\n          <div class=\"metrics\">\n            <div><span>理论次数 / 时</span><strong id=\"speed\"></strong></div>\n            <div><span id=\"leftLabel\">剩余次数</span><strong id=\"left\"></strong></div>\n            <div><span>预计完成</span><strong id=\"finish\" class=\"gold\"></strong></div>\n          </div>\n          <div class=\"line divided\"><span>工作队列</span><strong id=\"queue\"></strong></div>\n          <p id=\"queueItems\" class=\"hint\" hidden></p>\n          <p id=\"timingHint\" class=\"hint\"></p>\n        </div>\n      </article>\n      <button id=\"routeAlert\" class=\"card route-alert\" hidden></button>\n      <article id=\"record\" class=\"card pad stack\" hidden>\n        <div class=\"heading\">\n          <h2><svg><use href=\"#watch\"/></svg>本次记录</h2>\n          <span class=\"clock\" id=\"sessionTime\"></span>\n          <button class=\"link\" id=\"resetSession\" title=\"从当前余额重新计算\">重新计时</button>\n        </div>\n        <div class=\"metrics\">\n          <div><span>银币余额</span><strong id=\"silver\"></strong></div>\n          <div><span>银币增减</span><strong id=\"delta\"></strong></div>\n          <div><span>折合 / 时</span><strong id=\"hourly\"></strong></div>\n        </div>\n        <p class=\"hint\" id=\"sessionHint\"></p>\n        <div class=\"stack small-gap divided\">\n          <div class=\"line\"><span class=\"inline\"><svg><use href=\"#bag\"/></svg>背包</span><strong id=\"bagCount\"></strong></div>\n          <progress id=\"bagBar\" aria-label=\"背包使用率\" max=\"1\"></progress>\n        </div>\n      </article>\n      <article id=\"shortcuts\" class=\"card pad\">\n        <h2>随手算</h2>\n        <p class=\"hint\">点「体验示例」试用合成表、行情和技能排行。</p>\n        <button class=\"shortcut\" data-goto=\"plan\"><svg><use href=\"#route\"/></svg>采集与升级时间<svg><use href=\"#arrow\"/></svg></button>\n        <button class=\"shortcut\" data-goto=\"batch\"><svg><use href=\"#hammer\"/></svg>制作缺料与成本<svg><use href=\"#arrow\"/></svg></button>\n        <button class=\"shortcut\" data-goto=\"sale\"><svg><use href=\"#coins\"/></svg>市场税后利润<svg><use href=\"#arrow\"/></svg></button>\n        <button class=\"shortcut\" data-goto=\"worth\"><svg><use href=\"#bag\"/></svg>身家与库存明细<svg><use href=\"#arrow\"/></svg></button>\n        <button class=\"shortcut\" data-goto=\"rank\"><svg><use href=\"#rank\"/></svg>赚钱与升级方案<svg><use href=\"#arrow\"/></svg></button>\n      </article>\n      <article class=\"card pad\" id=\"notifications\">\n        <div class=\"heading\">\n          <h2><svg><use href=\"#bell\"/></svg>挂机提醒</h2>\n          <button class=\"link\" id=\"testAlert\">发送测试</button>\n        </div>\n        <label class=\"switch\">停工或回到待机<input type=\"checkbox\" role=\"switch\" data-alert=\"stop\"></label>\n        <label class=\"switch\">背包装满<input type=\"checkbox\" role=\"switch\" data-alert=\"full\"></label>\n        <label class=\"switch\">当前技能升级<input type=\"checkbox\" role=\"switch\" data-alert=\"level\"></label>\n        <p class=\"hint\" id=\"alertHint\">可以收起侧栏，请保持游戏标签页打开。浏览器休眠时提醒可能延迟。</p>\n      </article>\n    </section>\n\n    <section role=\"tabpanel\" id=\"planPane\" aria-labelledby=\"tab-plan\" hidden>\n      <article class=\"card pad source stack\">\n        <div class=\"heading\">\n          <div><p class=\"eyebrow\">规划项目</p><h2 id=\"planTitle\">采集或制作</h2></div>\n          <button class=\"primary compact\" id=\"pickPlan\">选择项目</button>\n        </div>\n        <p class=\"hint\" id=\"planFacts\"></p>\n        <button class=\"route-alert\" id=\"planRoute\" hidden></button>\n        <button class=\"compact\" id=\"planNext\" hidden></button>\n        <div id=\"planFromGame\" class=\"stack small-gap divided\" hidden>\n          <div class=\"heading\">\n            <div><p class=\"eyebrow\" id=\"planSource\"></p><h2 id=\"selectionName\"></h2></div>\n            <button class=\"compact\" id=\"usePlan\" disabled>用这个</button>\n          </div>\n          <p class=\"hint\" id=\"selectionInfo\"></p>\n          <div id=\"levelPlans\" class=\"stack small-gap\" hidden></div>\n        </div>\n      </article>\n      <article class=\"card pad stack\">\n        <div class=\"heading\"><h2>想攒到多少？</h2><button class=\"link\" data-reset=\"plan\">重置</button></div>\n        <div class=\"fields\">\n          <label><span id=\"planTargetLabel\">目标总数（含已有）</span><input data-bind=\"plan.target\" inputmode=\"numeric\" data-type=\"count\" placeholder=\"例如 100\"></label>\n          <label><span id=\"planOwnedLabel\">现在已有</span><input data-bind=\"plan.owned\" inputmode=\"numeric\" data-type=\"count\"></label>\n        </div>\n        <p class=\"hint\" id=\"planExample\">例如已有 20 件，想攒到 100 件，就再做 80 件。</p>\n        <details id=\"planAdvanced\">\n          <summary>手动调整速度和经验</summary>\n          <div class=\"stack\">\n            <label>项目名称<input data-bind=\"plan.name\" maxlength=\"50\" placeholder=\"例如开采铜矿\"></label>\n            <div class=\"segmented\" aria-label=\"计算方式\" role=\"group\">\n              <button data-mode=\"rate\" aria-pressed=\"true\">按时产</button>\n              <button data-mode=\"turn\" aria-pressed=\"false\">按单次</button>\n            </div>\n            <label id=\"rateInputs\">每小时产量<input data-bind=\"plan.rate\" inputmode=\"decimal\" data-type=\"decimal\" data-positive placeholder=\"如 720\"></label>\n            <div class=\"fields\" id=\"turnInputs\" hidden>\n              <label>单次耗时（秒）<input data-bind=\"plan.seconds\" inputmode=\"decimal\" data-type=\"decimal\" data-positive placeholder=\"如 5\"></label>\n              <label>单次产出<input data-bind=\"plan.perTurn\" inputmode=\"numeric\" data-type=\"count\" data-positive></label>\n            </div>\n            <div class=\"fields\">\n              <label>每小时可得经验<input data-bind=\"plan.xpRate\" inputmode=\"decimal\" data-type=\"decimal\" data-positive placeholder=\"例如 6000\"></label>\n              <label>升级还差经验<input data-bind=\"plan.xpNeed\" inputmode=\"decimal\" data-type=\"decimal\" placeholder=\"只影响升级时间\"></label>\n            </div>\n            <button id=\"useSkill\" hidden></button>\n          </div>\n        </details>\n      </article>\n      <article class=\"card pad results stack\">\n        <div class=\"line\"><h2>预计用时</h2><strong id=\"planTime\" class=\"big\"></strong></div>\n        <div class=\"line\"><span>目标还差</span><strong id=\"planGap\"></strong></div>\n        <div class=\"line\"><span>现在开始，约完成于</span><strong id=\"planEnd\"></strong></div>\n        <div class=\"line\"><span>期间可得经验</span><strong id=\"planXP\"></strong></div>\n        <div class=\"line\"><span>升到下一级用时</span><strong id=\"planLevel\"></strong></div>\n        <p class=\"hint\" id=\"planHint\"></p>\n      </article>\n    </section>\n\n    <section role=\"tabpanel\" id=\"batchPane\" aria-labelledby=\"tab-batch\" hidden>\n      <article class=\"card pad stack\" id=\"recipeCard\">\n        <div class=\"heading\">\n          <h2><svg><use href=\"#hammer\"/></svg>合成图鉴</h2>\n          <button class=\"link\" id=\"openPicks\">查看自选</button>\n        </div>\n        <div id=\"atlasLayout\" class=\"stack\">\n          <div id=\"atlasIndex\" class=\"stack small-gap\">\n            <input type=\"search\" id=\"recipeSearch\" placeholder=\"搜物品、材料、技能或怪物\" aria-label=\"搜索合成图鉴\" maxlength=\"60\" enterkeyhint=\"search\">\n            <div class=\"segmented\" role=\"group\" aria-label=\"图鉴目录\">\n              <button data-shelf=\"craft\" aria-pressed=\"true\">配方</button>\n              <button data-shelf=\"all\" aria-pressed=\"false\">物品</button>\n              <button data-shelf=\"stars\" aria-pressed=\"false\">收藏</button>\n              <button data-shelf=\"recent\" aria-pressed=\"false\">最近</button>\n            </div>\n            <div id=\"atlasFilters\" class=\"fields\">\n              <select aria-label=\"制作技能\" id=\"recipeSkill\"></select>\n              <select aria-label=\"制作条件\" id=\"recipeScope\"><option value=\"all\">全部等级</option><option value=\"eligible\">等级可做</option><option value=\"ready\">现料够做</option><option value=\"next\">即将解锁</option></select>\n            </div>\n            <div class=\"heading\">\n              <small id=\"recipeHint\" role=\"status\"></small>\n              <select id=\"recipeLevel\" aria-label=\"等级段\"></select>\n            </div>\n            <div class=\"atlas-pager\" id=\"atlasPager\">\n              <button class=\"compact\" id=\"atlasPrev\" aria-label=\"上一页\">‹</button>\n              <select id=\"atlasPage\" aria-label=\"跳到第几页\"></select>\n              <button class=\"compact\" id=\"atlasNext\" aria-label=\"下一页\">›</button>\n            </div>\n            <div id=\"recipeRows\" class=\"atlas-grid\"></div>\n            <p id=\"atlasHelp\" class=\"hint\">点物品查来源和用途。电脑悬停按 <kbd>R</kbd> 查配方，按 <kbd>U</kbd> 查用途。</p>\n          </div>\n          <div id=\"atlasDetail\" class=\"stack\" hidden>\n            <div id=\"atlasTop\" class=\"stack\"></div>\n            <div id=\"atlasUsesFilter\" class=\"fields\" hidden>\n              <input type=\"search\" id=\"atlasFind\" placeholder=\"搜成品或技能\" aria-label=\"在用途中搜索成品或技能\" maxlength=\"60\" enterkeyhint=\"search\">\n              <select id=\"atlasScope\" aria-label=\"用途条件\">\n                <option value=\"all\">全部用途</option><option value=\"eligible\">等级可做</option><option value=\"ready\">现料够做</option><option value=\"next\">即将解锁</option>\n              </select>\n            </div>\n            <div id=\"atlasResults\" class=\"stack\"></div>\n          </div>\n        </div>\n        <button class=\"compact\" id=\"resumeBatch\" hidden>继续上次试算</button>\n      </article>\n      <article id=\"batchSelection\" class=\"card pad source stack\" hidden>\n        <div class=\"heading\">\n          <div><p class=\"eyebrow\" id=\"batchLabel\"></p><h2 id=\"batchTitle\"></h2></div>\n          <button class=\"compact\" id=\"backRecipes\">换配方</button>\n        </div>\n        <div class=\"fields\" id=\"batchScale\">\n          <label>制作几次<input id=\"batchTurns\" value=\"1\" inputmode=\"numeric\" data-type=\"count\" data-positive></label>\n          <button id=\"useStock\" class=\"compact\"></button>\n        </div>\n        <p class=\"hint\" id=\"batchFacts\"></p>\n        <button class=\"route-alert\" id=\"batchRoute\" hidden></button>\n        <div id=\"ingredientList\"></div>\n      </article>\n      <article id=\"batchResults\" class=\"card pad results stack\" hidden>\n        <div class=\"line\"><h2>整批成本</h2><strong class=\"big\" id=\"batchTotal\"></strong></div>\n        <div class=\"line\"><span>平均每件成本</span><strong id=\"batchUnit\"></strong></div>\n        <div class=\"line\"><span>只买缺少的材料</span><strong id=\"batchPurchase\"></strong></div>\n        <p class=\"hint\" id=\"batchHint\"></p>\n        <div class=\"stack small-gap divided\" id=\"batchOffers\"></div>\n        <button class=\"primary\" id=\"toSale\" disabled>试算其他售价<svg><use href=\"#arrow\"/></svg></button>\n        <div class=\"actions\"><button class=\"compact\" id=\"planBatch\">按这批规划</button><button class=\"compact\" id=\"compareBatch\">加入对比</button></div>\n      </article>\n      <details class=\"card pad\" id=\"batchEditor\">\n        <summary>手动填写或修改配方</summary>\n        <div class=\"stack\">\n          <div id=\"batchFromGame\" class=\"stack small-gap\">\n            <div class=\"heading\">\n              <div><p class=\"eyebrow\">游戏中正在查看</p><h2 id=\"batchSource\"></h2></div>\n              <button class=\"compact\" id=\"useBatch\" disabled>用这个</button>\n            </div>\n            <p class=\"hint\" id=\"batchInfo\"></p>\n          </div>\n          <div class=\"heading\"><h2>整批用料</h2><button class=\"link\" data-reset=\"batch\">重置</button></div>\n          <div class=\"product-fields\">\n            <label>产物名称<input data-bind=\"batch.name\" maxlength=\"50\" placeholder=\"如铜锭\"></label>\n            <label>品级<select data-bind=\"batch.rarity\" data-grade-select></select></label>\n          </div>\n          <div class=\"fields\">\n            <label>这批做出几件<input data-bind=\"batch.output\" inputmode=\"numeric\" data-type=\"count\" data-positive></label>\n            <label>整批制作费（银）<input data-bind=\"batch.fee\" inputmode=\"decimal\" data-type=\"money\"></label>\n          </div>\n          <p class=\"hint\">已有材料也计入成本。免费填 0，留空表示待报价。</p>\n          <button class=\"compact\" id=\"priceMaterials\" disabled>按左一补齐材料价</button>\n          <div id=\"materials\"></div>\n          <button id=\"addMaterial\" class=\"dashed\"><svg><use href=\"#plus\"/></svg>添加材料</button>\n          <div class=\"heading divided\" id=\"optionEditor\"><h2><svg><use href=\"#rank\"/></svg>手动对比参数</h2></div>\n          <div class=\"fields\">\n            <label>技能<input data-bind=\"batch.skill\" maxlength=\"24\" placeholder=\"如锻造\"></label>\n            <label>整批耗时（秒）<input data-bind=\"batch.seconds\" data-type=\"decimal\" data-positive inputmode=\"decimal\" placeholder=\"对比时需要\"></label>\n            <label>整批经验<input data-bind=\"batch.experience\" data-type=\"decimal\" inputmode=\"decimal\" placeholder=\"升级对比用\"></label>\n            <label>缺价时的售价<input data-bind=\"batch.salePrice\" data-type=\"count\" data-positive inputmode=\"numeric\" placeholder=\"选填，整数银币\"></label>\n          </div>\n          <p class=\"hint\">比较时优先套用行情，缺价时使用手填价。无材料的采集可移除材料行，费用填 0。</p>\n          <button class=\"compact\" id=\"saveOption\">保存手填方案并对比</button>\n        </div>\n      </details>\n    </section>\n\n    <section role=\"tabpanel\" id=\"salePane\" aria-labelledby=\"tab-sale\" hidden>\n      <article class=\"card pad source stack\">\n        <div class=\"heading\">\n          <h2 id=\"marketName\">市场行情</h2>\n          <button class=\"primary compact\" id=\"pickSale\">选物品试算</button>\n        </div>\n        <p class=\"hint\" id=\"marketInfo\"></p>\n        <div id=\"marketSync\" hidden>\n          <div class=\"heading\">\n            <label class=\"switch\">后台读行情<input type=\"checkbox\" role=\"switch\" id=\"marketAuto\" aria-describedby=\"syncHint\"></label>\n            <button class=\"compact\" id=\"marketOnce\" aria-describedby=\"syncState\">读取一次</button>\n          </div>\n          <p class=\"hint\" id=\"syncState\" role=\"status\"></p>\n          <p class=\"hint\" id=\"syncHint\">开启后，游戏在前台时每 5 分钟查询一次市场目录。无需开市场，不会下单。</p>\n        </div>\n        <div id=\"quoteButtons\" class=\"fields\" hidden>\n          <button data-quote=\"ask\"><span>左一 · 最低卖价</span><strong id=\"askPrice\"></strong><small id=\"askQty\"></small></button>\n          <button data-quote=\"bid\"><span>右一 · 最高收购</span><strong id=\"bidPrice\"></strong><small id=\"bidQty\"></small></button>\n        </div>\n        <button id=\"useTicket\" hidden></button>\n      </article>\n      <div class=\"segmented\" role=\"group\" aria-label=\"市场工具\">\n        <button data-market-page=\"book\" aria-pressed=\"true\" id=\"bookTab\">行情簿</button>\n        <button data-market-page=\"calculator\" aria-pressed=\"false\">售价试算</button>\n      </div>\n      <article id=\"bookCard\" class=\"card pad stack\">\n        <div class=\"heading\">\n          <h2>本机行情</h2>\n          <button class=\"link\" id=\"importPrices\">导入</button>\n          <input type=\"file\" id=\"priceFile\" accept=\".json,application/json\" aria-label=\"导入本站行情文件\" hidden>\n          <button class=\"link\" id=\"exportPrices\">导出</button>\n          <button class=\"link\" id=\"clearPrices\">清空</button>\n        </div>\n        <input id=\"bookSearch\" type=\"search\" aria-label=\"搜索行情\" placeholder=\"搜索商品、品级或强化等级\" maxlength=\"60\">\n        <p class=\"hint\" id=\"bookTip\"></p>\n        <div class=\"price-grid column-labels\"><span>商品 / 记录时间</span><span>左一 · 卖</span><span>右一 · 收</span></div>\n        <div id=\"bookRows\"></div>\n        <button class=\"dashed\" id=\"bookMore\" hidden>显示更多</button>\n        <p class=\"hint\">点击价格试算。「总」是挂单总量，不是一档量；「×」是详情中的一档量。未分级列表价仅作普通未强化参考，行情满 24 小时不再套用。</p>\n      </article>\n      <article class=\"card pad stack\" data-calculator hidden>\n        <div class=\"heading\"><h2 id=\"saleTitle\">出售试算</h2><button class=\"link\" data-reset=\"sale\">重置</button></div>\n        <p id=\"saleChoice\" class=\"hint\">点「选物品试算」或在行情簿中点价格。</p>\n        <button id=\"saleReference\" class=\"route-alert\" hidden></button>\n        <div class=\"fields\" id=\"salePrices\" hidden>\n          <button class=\"compact\" data-sale-side=\"ask\"></button>\n          <button class=\"compact\" data-sale-side=\"bid\"></button>\n        </div>\n        <div class=\"fields\">\n          <label>每件卖多少银<input data-bind=\"sale.price\" inputmode=\"numeric\" data-type=\"count\" data-positive placeholder=\"可改价试算\"></label>\n          <label>出售数量<input data-bind=\"sale.quantity\" inputmode=\"numeric\" data-type=\"count\" data-positive></label>\n          <label>成本怎么算<select id=\"saleBasis\"></select></label>\n          <label>这批总成本（银）<input data-bind=\"sale.cost\" inputmode=\"decimal\" data-type=\"money\" placeholder=\"可直接改总价\"></label>\n        </div>\n        <p class=\"hint\" id=\"saleDepth\"></p>\n        <details id=\"saleAdvanced\">\n          <summary>修改商品、品级或回收价</summary>\n          <div class=\"stack\">\n            <div class=\"product-fields\">\n              <label>商品名称<input data-bind=\"sale.name\" maxlength=\"50\" placeholder=\"如铜锭\"></label>\n              <label>品级<select data-bind=\"sale.rarity\" data-grade-select></select></label>\n            </div>\n            <label>商人回收单价（银）<input data-bind=\"sale.merchant\" inputmode=\"decimal\" data-type=\"money\" placeholder=\"未知时可补填\"></label>\n          </div>\n        </details>\n      </article>\n      <article class=\"card pad results stack\" data-calculator hidden>\n        <div class=\"line\"><h2>税后净利润</h2><strong class=\"big\" id=\"profit\"></strong></div>\n        <div class=\"metrics\">\n          <div><span>保本单价</span><strong id=\"breakEven\"></strong></div>\n          <div><span>单件净利</span><strong id=\"unitProfit\"></strong></div>\n          <div><span>成本回报率</span><strong id=\"roi\"></strong></div>\n        </div>\n        <div class=\"line divided\"><span>成交总额</span><strong id=\"gross\"></strong></div>\n        <div class=\"line\"><span>卖方税（3%）</span><strong id=\"tax\"></strong></div>\n        <div class=\"line\"><span>税后实收</span><strong id=\"net\"></strong></div>\n        <div class=\"line divided\"><span id=\"merchantLabel\">商人每件回收</span><strong id=\"merchantUnit\"></strong></div>\n        <div class=\"line\"><span>整批卖给商人</span><strong id=\"merchantTotal\"></strong></div>\n        <div class=\"line\"><span>走市场多赚</span><strong id=\"vsMerchant\"></strong></div>\n        <p class=\"hint\" id=\"saleHint\"></p>\n      </article>\n    </section>\n    <section role=\"tabpanel\" id=\"worthPane\" aria-labelledby=\"tab-worth\" hidden>\n      <article class=\"card\">\n        <div class=\"scenery balance\">\n          <span class=\"eyebrow\">已知身家 · 银币</span>\n          <h2 id=\"worthTotal\">—</h2>\n          <p id=\"worthSummary\">等待读取当前角色的库存</p>\n        </div>\n        <div class=\"pad stack\">\n          <div class=\"segmented\" role=\"group\" aria-label=\"库存估值方式\">\n            <button data-worth-side=\"bid\" aria-pressed=\"true\">右一估值</button>\n            <button data-worth-side=\"ask\" aria-pressed=\"false\">左一挂售</button>\n            <button data-worth-side=\"merchant\" aria-pressed=\"false\">商人回收</button>\n          </div>\n          <div class=\"metrics\">\n            <div><span>银币余额</span><strong id=\"worthSilver\"></strong></div>\n            <div><span>物品估值</span><strong id=\"worthGoods\"></strong></div>\n            <div><span>缺价种类</span><strong id=\"worthMissing\"></strong></div>\n          </div>\n          <div class=\"line divided\"><span>右一已知深度内可卖</span><strong id=\"worthLiquid\"></strong></div>\n          <p class=\"hint\" id=\"worthHint\"></p>\n        </div>\n      </article>\n      <article class=\"card pad stack\">\n        <div class=\"heading\"><h2>本次库存快照</h2><button class=\"link\" id=\"clearInventory\">清空快照</button></div>\n        <div class=\"stock-sources\" id=\"stockSources\"></div>\n        <p class=\"hint\" id=\"stockHint\"></p>\n      </article>\n      <article class=\"card pad stack\">\n        <div class=\"heading\"><h2>物品明细</h2><button class=\"link\" data-goto=\"sale\" id=\"toBook\">查看行情</button></div>\n        <input id=\"stockSearch\" type=\"search\" aria-label=\"搜索库存\" placeholder=\"搜索物品、品级或存放处\" maxlength=\"60\">\n        <div id=\"stockRows\"></div>\n        <button class=\"dashed\" id=\"stockMore\" hidden>显示更多</button>\n      </article>\n    </section>\n    <section role=\"tabpanel\" id=\"rankPane\" aria-labelledby=\"tab-rank\" hidden>\n      <article class=\"card pad source stack\">\n        <div class=\"heading\"><h2>收益对比</h2><small id=\"rankCount\"></small></div>\n        <div class=\"segmented\" role=\"group\" aria-label=\"比较指标\">\n          <button data-rank-mode=\"profit\" aria-pressed=\"true\">最赚钱</button>\n          <button data-rank-mode=\"upgrade\" aria-pressed=\"false\">经验多</button>\n        </div>\n        <div class=\"segmented\" id=\"experienceModes\" role=\"group\" aria-label=\"经验排名方式\" hidden>\n          <button data-xp-mode=\"balanced\" aria-pressed=\"true\">综合成本</button>\n          <button data-xp-mode=\"speed\" aria-pressed=\"false\">只看经验</button>\n        </div>\n        <div class=\"fields\">\n          <label>对比范围<select id=\"rankScope\"><option value=\"eligible\">等级可做</option><option value=\"ready\">现料够做</option><option value=\"picks\">我的自选</option></select></label>\n          <label>技能<select id=\"rankSkill\"></select></label>\n          <label>产物卖给谁<select id=\"sellSide\"><option value=\"bid\">右一 · 即卖</option><option value=\"ask\">左一 · 挂售</option><option value=\"merchant\">商人回收</option></select></label>\n          <label>排名成本<select id=\"rankBasis\"><option value=\"direct\">左一直购</option><option value=\"scratch\">从零制作</option></select></label>\n          <label id=\"levelGoal\" hidden>升到几级<input id=\"targetLevel\" data-type=\"count\" data-positive inputmode=\"numeric\" placeholder=\"默认下一级\"></label>\n          <label id=\"xpGoal\" hidden>还需经验<input id=\"targetXP\" data-type=\"decimal\" data-positive inputmode=\"decimal\" placeholder=\"如 1000\"></label>\n          <label id=\"incomeField\" hidden>赚银速度（银/分）<input id=\"rankIncome\" data-type=\"money\" data-positive inputmode=\"decimal\"></label>\n        </div>\n        <p id=\"rankProgress\" class=\"hint\" hidden></p>\n        <p class=\"hint\" id=\"rankHint\"></p>\n        <div class=\"actions\" id=\"rankLinks\">\n          <button class=\"link\" id=\"rankRecipes\">去合成表选配方</button>\n          <button class=\"link\" id=\"rankVerify\" hidden>核对当前报价</button>\n          <button class=\"link\" id=\"rankMarket\">去市场读行情</button>\n        </div>\n        <div id=\"rankFallback\" class=\"stack small-gap divided\" hidden>\n          <button class=\"compact\" id=\"captureOption\"></button>\n          <button class=\"link\" id=\"rankFillXP\" hidden></button>\n        </div>\n      </article>\n      <details id=\"skillLeaders\" class=\"card pad\" hidden open>\n        <summary>各技能最高时薪 · 点选查看</summary>\n        <div id=\"rankSummary\"></div>\n      </details>\n      <div class=\"stack\" id=\"rankRows\"></div>\n      <button class=\"dashed\" id=\"rankMore\" hidden>显示更多</button>\n      <p class=\"hint\">直购按左一买材料。从零制作按左一买基础原料，逐级制作半成品，经验只计目标技能，含同技能的前置制作。即卖量和商人总价按所选排名方案的产量计算。卖方税按同种产物成交总额的 3% 向下取整，商人免税。先看近 1 天，成交不足 10 件时扩至近 3 天。在售量达到同期成交量的一半提示偏多，达到全部提示饱和。</p>\n    </section>\n    <section role=\"tabpanel\" id=\"adventurePane\" aria-labelledby=\"tab-adventure\" hidden>\n      <div class=\"segmented\" id=\"adventureNav\" role=\"group\" aria-label=\"冒险工具\">\n        <button data-adventure=\"route\" aria-pressed=\"true\">顺路</button>\n        <button data-adventure=\"gift\" aria-pressed=\"false\">送礼</button>\n        <button data-adventure=\"quest\" aria-pressed=\"false\">委托</button>\n        <button data-adventure=\"fight\" aria-pressed=\"false\">出战</button>\n        <button data-adventure=\"book\" aria-pressed=\"false\">刷书</button>\n      </div>\n      <article id=\"adventureTools\" class=\"card pad stack small-gap\">\n        <div class=\"heading\"><h2 id=\"adventureTitle\"></h2><small class=\"gold\" id=\"adventureCount\"></small></div>\n        <div class=\"fields\" id=\"adventureFilter\">\n          <input type=\"search\" id=\"adventureSearch\" aria-label=\"筛选冒险目标\" maxlength=\"50\">\n          <select id=\"adventureChoice\" aria-label=\"选择冒险目标\"></select>\n        </div>\n        <div class=\"fields\" id=\"giftFilters\" hidden>\n          <select aria-label=\"送礼策略\" id=\"giftMode\"><option value=\"budget\">买礼最省</option><option value=\"fast\">尽快达标</option><option value=\"stock\">库存优先</option></select>\n          <select aria-label=\"好感目标\" id=\"giftTarget\"><option value=\"\">下一门槛</option><option value=\"20\">相识 · 15</option><option value=\"60\">友好 · 40</option><option value=\"120\">亲近 · 60</option><option value=\"150\">缘分 · 75</option><option value=\"180\">满好感 · 90</option></select>\n        </div>\n        <div class=\"segmented\" id=\"questFilters\" role=\"group\" aria-label=\"按奖励找委托\" hidden>\n          <button data-reward=\"all\" aria-pressed=\"true\">全部</button><button data-reward=\"speed\">永久加速</button><button data-reward=\"recipe\">配方</button><button data-reward=\"item\">物品</button>\n        </div>\n        <label class=\"switch\" id=\"wageFilter\" hidden>计入这段时间本可赚的银币<input id=\"bookWage\" type=\"checkbox\" role=\"switch\" checked></label>\n        <p class=\"hint\" id=\"adventureHint\"></p>\n      </article>\n      <div id=\"adventureBody\" class=\"stack\"></div>\n    </section>\n  </main>\n  <template id=\"materialRow\">\n    <div class=\"material stack small-gap\">\n      <div class=\"heading\">\n        <input data-field=\"name\" placeholder=\"材料名称\" aria-label=\"材料名称\" maxlength=\"50\">\n        <select data-grade-select aria-label=\"材料品级\"></select>\n        <strong data-short></strong>\n        <button class=\"icon-button\" data-remove aria-label=\"移除材料\" title=\"移除材料\"><svg><use href=\"#close\"/></svg></button>\n      </div>\n      <div class=\"fields three\">\n        <label>已有<input data-field=\"have\" inputmode=\"numeric\" data-type=\"count\"></label>\n        <label>整批所需<input data-field=\"need\" inputmode=\"numeric\" data-type=\"count\" data-positive placeholder=\"数量\"></label>\n        <label>单价<input data-field=\"price\" inputmode=\"decimal\" data-type=\"money\" placeholder=\"待填\"></label>\n      </div>\n      <button class=\"link\" data-material-price hidden></button>\n    </div>\n  </template>\n  <dialog id=\"picker\" aria-labelledby=\"pickerTitle\">\n    <div class=\"heading\"><h2 id=\"pickerTitle\"></h2><button id=\"pickerClose\" class=\"icon-button\" aria-label=\"关闭选择\"><svg><use href=\"#close\"/></svg></button></div>\n    <input type=\"search\" id=\"pickerSearch\" placeholder=\"输入名称或技能\" aria-label=\"搜索项目或物品\" maxlength=\"60\" autofocus>\n    <div id=\"pickerList\">\n      <div id=\"pickerRows\"></div>\n      <button class=\"dashed\" id=\"pickerMore\" hidden>显示更多</button>\n    </div>\n  </dialog>\n  <dialog id=\"guide\" aria-labelledby=\"guideTitle\">\n    <div class=\"heading\"><h2 id=\"guideTitle\">使用手札</h2><button id=\"helpClose\" class=\"icon-button\" aria-label=\"关闭说明\" autofocus><svg><use href=\"#close\"/></svg></button></div>\n    <div class=\"stack\">\n      <p>安装后刷新荒野放置，进入角色并使用简体中文。</p>\n      <p><b>挂机</b>　提醒默认关闭。停工或待机持续约 2 秒才提醒，手动暂停不提醒。开启后可发送测试。</p>\n      <p><b>规划</b>　点「选择项目」，选采集或制作，再改目标数量。也可以直接按升到下一级规划。</p>\n      <p><b>市场</b>　油猴版默认后台读取行情，可在市场页关闭。左一是最低卖价，右一是最高收购价，打开商品详情可补充一档量。</p>\n      <p><b>合成表</b>　搜物品并点图标，查看配方与用途。电脑悬停物品按 R 看来源，按 U 看用途。点材料继续追溯，点星标收藏。筛等级段或直接跳页，选好配方就能试算、规划或对比。</p>\n      <p><b>冒险</b>　「顺路」匹配当前工作和队列；「委托」按奖励反查居民；「送礼」比较左一成本或库存机会成本。已接交付优先预留，仓库里的物品要取出才算达标。</p>\n      <p><b>出战与刷书</b>　出战页自动检查装备、命中和四槽补给。战斗中按本页击杀与库存变化估算刷书成本；掉率是概率，不是保底。</p>\n      <p><b>售价试算</b>　点「选物品试算」，切换左一或右一，也可以改售价。总成本可以按配方、买入价或手填计算。</p>\n      <p><b>身家</b>　「角色直读」自动统计库存。「画面识别」需打开背包、未筛选的仓库和角色装备页，转移物品后请重新查看。</p>\n      <p><b>对比</b>　「最赚钱」按每小时净收益排序。「经验多」可按每分钟实得经验排序，也可把补赚净亏损的时间计入总耗时。净收益为正表示盈利，为负表示亏损。</p>\n      <button id=\"guideDemo\">体验示例</button>\n      <a href=\"https://cn.wildreachidle.com/legal/zh-Hans/rules.html\" target=\"_blank\" rel=\"noreferrer\">查看官方游戏规则<svg><use href=\"#out\"/></svg></a>\n    </div>\n  </dialog>\n  <dialog id=\"clearDialog\" aria-labelledby=\"clearTitle\">\n    <div class=\"stack\">\n      <h2 id=\"clearTitle\">确认清空？</h2>\n      <p id=\"clearMessage\"></p>\n      <div class=\"actions\"><button id=\"cancelClear\" autofocus>取消</button><button id=\"confirmClear\" class=\"primary\">确认清空</button></div>\n    </div>\n  </dialog>\n  <div id=\"toast\" role=\"status\" hidden></div>",
+":host {\n  all: initial;\n  color-scheme: dark;\n  --bg: #1d1721;\n  --card: #2b222e;\n  --field: #211b26;\n  --line: #4e3e4b;\n  --gold: #ffce82;\n  --ink: #fff1dd;\n  --muted: #c3afbb;\n  --mint: #91e2ba;\n  --red: #ffa294;\n  --pad: clamp(12px, 4vw, 18px);\n  font: 14px/1.55 \"Segoe UI\", \"Microsoft YaHei UI\", \"PingFang SC\", system-ui, sans-serif;\n  font-variant-numeric: tabular-nums;\n  background: var(--bg);\n  color: var(--ink);\n  overflow-wrap: anywhere;\n  scrollbar-width: thin;\n  scrollbar-color: #5c4a5a var(--bg);\n}\n* { box-sizing: border-box; }\n[hidden], .symbols { display: none !important; }\nbody, h1, h2, p { margin: 0; }\nbody { max-width: 540px; margin: auto; }\nsvg {\n  width: 18px;\n  height: 18px;\n  flex: none;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.8;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  pointer-events: none;\n}\nh1 { font-size: 18px; letter-spacing: .08em; white-space: nowrap; margin-right: auto; }\nh2 { font-size: 15px; letter-spacing: .025em; }\nstrong, b { font-weight: 650; }\nbutton, input, select, .button { color: inherit; font: inherit; }\nbutton, a, .switch { cursor: pointer; -webkit-tap-highlight-color: transparent; }\nbutton, a, h2, .inline, .heading, .bar, .status, .line, .switch, .actions, nav {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\nbutton, .button {\n  justify-content: center;\n  min-height: 42px;\n  padding: 7px 12px;\n  border: 1px solid #67515a;\n  border-radius: 8px;\n  background: #3b303e;\n  line-height: 1.4;\n  font-weight: 600;\n  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;\n}\nbutton:disabled { opacity: .52; cursor: default; }\nbutton:hover:not(:disabled), .button:hover { background-color: #4e3b47; border-color: #987562; }\nbutton:active:not(:disabled), .button:active { filter: brightness(.9); }\na { color: var(--gold); text-decoration: none; }\na:not(.button):hover { text-decoration: underline; }\n:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }\n.primary {\n  background: var(--gold);\n  border-color: var(--gold);\n  box-shadow: inset 0 -2px #e59c50;\n  color: #332232;\n}\n.primary:hover:not(:disabled) { background-color: #ffe0a0; border-color: #ffe0a0; }\n.link, .icon-button, nav button, .shortcut, .segmented button {\n  background: none;\n  border: 0;\n  padding: 0;\n}\n.icon-button { width: 38px; min-height: 38px; flex: none; color: var(--muted); margin-right: -7px; }\n.icon-button svg { width: 20px; height: 20px; }\n.link {\n  min-height: 36px;\n  padding: 4px 7px;\n  margin: -5px -7px -5px 0;\n  font-size: 13px;\n  color: var(--gold);\n  flex: none;\n}\nheader {\n  position: sticky;\n  top: 0;\n  z-index: 2;\n  background: var(--bg);\n  border-bottom: 1px solid var(--line);\n}\n.bar { padding: 10px var(--pad) 7px; }\n.bar img { image-rendering: pixelated; }\n.status {\n  gap: 6px;\n  font-weight: 600;\n  font-size: 12px;\n  line-height: 1.5;\n  color: var(--muted);\n  white-space: nowrap;\n}\n.status::before {\n  content: \"\";\n  width: 7px;\n  height: 7px;\n  border-radius: 50%;\n  background: currentColor;\n  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 10%, transparent);\n}\nnav { padding: 0 6px; gap: 2px; }\nnav button { min-height: 54px; flex: 1; flex-direction: column; gap: 4px; color: var(--muted); border-radius: 6px 6px 0 0; font-size: 13px; white-space: nowrap; }\nnav button[aria-selected=\"true\"] {\n  background: linear-gradient(transparent, #ffbb7013);\n  color: var(--gold);\n  box-shadow: inset 0 -2px var(--gold);\n}\nmain { padding: 14px clamp(10px, 3.4vw, 16px) 18px; }\nsection, .stack { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }\n.small-gap { gap: 7px; }\n.card, dialog {\n  border: 1px solid var(--line);\n  border-radius: 13px;\n  background-color: var(--card);\n  box-shadow: 0 3px 6px #110d151f;\n  overflow: clip;\n}\n.pad { padding: var(--pad); }\n.heading, .line, .switch { justify-content: space-between; }\n.heading > :first-child, .line > * { min-width: 0; }\n.heading > :first-child { margin-right: auto; }\nh2 svg, .shortcut svg:first-child { color: var(--gold); }\n.hint, .line > span, .metrics span, .clock, label, small { color: var(--muted); }\n.hint { font-size: 12px; line-height: 1.65; }\n.gold, .big, #guide b { color: var(--gold); }\n[data-tone=\"good\"] { color: var(--mint); }\n[data-tone=\"warn\"] { color: var(--red); }\n[data-tone=\"gold\"] { color: var(--gold); }\n.actions > * { flex: 1; }\n.divided { border-top: 1px solid var(--line); padding-top: 12px; }\n.line { font-size: 13px; }\n.line > strong { text-align: right; font-size: 14px; }\n.line > .big { font-size: 21px; line-height: 1.3; max-width: 70%; }\n.metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }\n.metrics > div + div { padding-left: 10px; border-left: 1px solid var(--line); }\n.metrics span, .metrics strong { display: block; }\n.metrics span { font-size: 12px; }\n.metrics strong { font-size: clamp(15px, 4.5vw, 18px); margin-top: 4px; line-height: 1.35; }\n.scenery {\n  padding: 17px 33% 15px var(--pad);\n  min-height: 110px;\n  display: flex;\n  flex-direction: column;\n  justify-content: center;\n  align-items: start;\n  gap: 5px;\n  background: linear-gradient(90deg, #2b2130 2%, #2b2130d9 39%, #2b213000 82%),\n    url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNjAgNTIiIHNoYXBlLXJlbmRlcmluZz0iY3Jpc3BFZGdlcyI+DQogIDxkZWZzPg0KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0ic2t5IiB4Mj0iMCIgeTI9IjEiPg0KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iIzUwMzQ1NCIvPg0KICAgICAgPHN0b3Agb2Zmc2V0PSIuNTEiIHN0b3AtY29sb3I9IiNjNDYzNjciLz4NCiAgICAgIDxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iI2ZmYmE2NCIvPg0KICAgIDwvbGluZWFyR3JhZGllbnQ+DQogICAgPGcgaWQ9ImZpciI+DQogICAgICA8cGF0aCBkPSJNMCAwaDF2M2gxdjJoMXYxSDJ2MmgydjJIMnYxaDF2MmgydjJIMXYzSDB2LTNoLTR2LTJoMnYtMmgxdi0xaC0yVjhoMlY2aC0xVjVoMVYzaDFaIi8+DQogICAgPC9nPg0KICAgIDxwYXRoIGlkPSJzdGFyIiBkPSJNMCAwaDF2MWgxdjFIMXYxSDBWMmgtMVYxaDFaIi8+DQogIDwvZGVmcz4NCiAgPHBhdGggZmlsbD0idXJsKCNza3kpIiBkPSJNMCAwaDE2MHY1MkgweiIvPg0KICA8ZyBmaWxsPSIjZmZkZGEwIj4NCiAgICA8dXNlIGhyZWY9IiNzdGFyIiB4PSI4OSIgeT0iOSIvPjx1c2UgaHJlZj0iI3N0YXIiIHg9IjE0OCIgeT0iNiIvPg0KICAgIDxwYXRoIGQ9Ik03MCAxMmgxdjFoLTF6bTUtOGgxdjFoLTF6bTI0IDNoMXYxaC0xem05IDVoMXYxaC0xem0xNC05aDF2MWgtMXptMTggN2gxdjFoLTF6bTE0IDVoMXYxaC0xeiIvPg0KICA8L2c+DQogIDxwYXRoIGZpbGw9IiNmOTk3NjQiIGQ9Ik0xMjEgMTFoMTB2MWgydjJoMnYyaDF2MTBoLTF2MmgtMnYyaC0ydjFoLTEwdi0xaC0ydi0yaC0ydi0yaC0xVjE2aDF2LTJoMnYtMmgyeiIvPg0KICA8cGF0aCBmaWxsPSIjZmZlMjk0IiBkPSJNMTIyIDEzaDh2MWgydjJoMXYyaDF2NmgtMXYyaC0xdjJoLTJ2MWgtOHYtMWgtMnYtMmgtMXYtMmgtMXYtNmgxdi0yaDF2LTJoMnoiLz4NCiAgPHBhdGggZmlsbD0iI2U1OTA4MCIgZD0iTTkyIDE2aDV2LTFoN3YxaDV2MUg5MnptMzkgNGg5di0xaDl2MWg1djFoLTIzem0tNjAgM2gxMHYtMWg4djFoOXYxSDcxeiIvPg0KICA8cGF0aCBmaWxsPSIjZmZkOTkwIiBkPSJNMTA2IDIyaDExdjFoLTExem0zMi03aDh2MWgtOHptLTIgMTBoMTB2MWgtMTB6Ii8+DQogIDxwYXRoIGZpbGw9IiM4MTUwNjYiIGQ9Ik00MCAzMmgxOHYtNGg4di0zaDZ2LTJoNHYtMmg0di0yaDZ2M2g0djNoNnYzaDV2LTNoNHYtMmg0di0zaDN2LTJoM3YtMmgzdjNoM3YzaDJ2MmgzdjJoM3YyaDR2Mmg3di00aDV2LTRoM3YtMmg1djNoN3YyOUg0MHoiLz4NCiAgPHBhdGggZmlsbD0iI2VkYWM4MiIgZD0iTTEwNCAyNGgydi0yaDN2LTJoM3YtMmgzdi0yaDN2M2gzdjNoMnYyaC0zdi0xaC0zdi0yaC0ydjJoLTR2MmgtM3YtMXoiLz4NCiAgPHBhdGggZmlsbD0iIzUxNDE1ZCIgZD0iTTMyIDM5aDI2di00aDEydi00aDl2LTNoNHYtM2g0di0zaDR2M2g0djJoNHYyaDR2Mmg3djJoNnYyaDd2LTJoNXYtM2g0di0yaDR2LTJoMnYtM2gzdi0yaDJ2LTNoM3YtMmgzdjJoM3YzaDN2M2gzdjJoMnYyNkgzMnoiLz4NCiAgPHBhdGggZmlsbD0iI2MzODE4NSIgZD0iTTEzNiAyNmgydi0zaDN2LTJoMnYtM2gzdi0yaDN2MmgzdjNoM3YzaC00di0yaC0ydi0xaC0ydjJoLTN2LTFoLTJ2M2gtMnYxeiIvPg0KICA8cGF0aCBmaWxsPSIjMzg0NTU2IiBkPSJNMCA0NGg1NnYtN2gzMXYtMmg3di0yaDl2MWg1djJoNnYyaDEwdi0yaDV2LTFoNnYtMmgxMXYtMmgxNHYyMUgweiIvPg0KICA8ZyBmaWxsPSIjMzQ0NTU1Ij4NCiAgICA8dXNlIGhyZWY9IiNmaXIiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDkxIDI0KSBzY2FsZSguOCkiLz4NCiAgICA8dXNlIGhyZWY9IiNmaXIiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDk4IDIyKSBzY2FsZSguOCkiLz4NCiAgICA8dXNlIGhyZWY9IiNmaXIiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDEwNCAyNikgc2NhbGUoLjcpIi8+DQogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxMTAgMjkpIHNjYWxlKC41KSIvPg0KICAgIDx1c2UgaHJlZj0iI2ZpciIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMTM4IDI2KSBzY2FsZSguNikiLz4NCiAgICA8dXNlIGhyZWY9IiNmaXIiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDE0NCAyMykgc2NhbGUoLjgpIi8+DQogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxNTIgMjIpIHNjYWxlKC45KSIvPg0KICA8L2c+DQogIDxwYXRoIGZpbGw9IiM1YzZkNzkiIGQ9Ik05NSAzOGg1NHYxMEg5NXoiLz4NCiAgPHBhdGggZmlsbD0iI2M1ODU3MiIgZD0iTTExMCAzOGgyM3YxaC0yM3ptNiAyaDEzdjFoLTEzem0tMiAyaDEwdjFoLTEwem0xMSAxaDR2MWgtNHptLTYgMmg0djFoLTR6Ii8+DQogIDxnIGZpbGw9IiMyMzM0M2UiPg0KICAgIDxwYXRoIGQ9Ik0wIDM3aDcwdi0yaDl2MWg2djJoOHYxaDV2Mmg2djFoNnYyaDR2MmgxMXYtMWg1di0yaDR2LTNoOHYtMmg3di0zaDExdjE3SDB6Ii8+DQogICAgPHVzZSBocmVmPSIjZmlyIiB4PSI3OSIgeT0iMjAiLz48dXNlIGhyZWY9IiNmaXIiIHg9Ijg5IiB5PSIyMyIvPjx1c2UgaHJlZj0iI2ZpciIgeD0iMTAyIiB5PSIzMCIvPg0KICAgIDx1c2UgaHJlZj0iI2ZpciIgeD0iMTQ1IiB5PSIyNCIvPjx1c2UgaHJlZj0iI2ZpciIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMTU0IDEzKSBzY2FsZSgxLjYpIi8+DQogICAgPHVzZSBocmVmPSIjZmlyIiB4PSIxNTkiIHk9IjE4Ii8+DQogIDwvZz4NCiAgPHBhdGggZmlsbD0iIzI3MjQzMyIgZD0iTTAgNDNoNzh2Mmg3di0xaDh2MWg2djJoMTF2LTFoMTJ2MWg4di0yaDE1di0yaDE1djlIMHoiLz4NCiAgPHBhdGggZmlsbD0iIzdlNDg0NyIgZD0iTTEyNCA0NWgxOHYxaDR2MWgtMjR2LTFoMnoiLz4NCiAgPHBhdGggZmlsbD0iI2ZmYmQ2OSIgZD0iTTEyOSA0NXYtMmgxdi0yaDF2LTJoMXYtMmgxdi0yaDJ2MmgxdjJoMXYyaDF2MmgxdjJ6Ii8+DQogIDxwYXRoIGZpbGw9IiNiYjU4NTIiIGQ9Ik0xMzUgMzVoNXYyaDF2MmgxdjJoMXYyaDF2MmgtNXYtMmgtMXYtMmgtMXYtMmgtMXYtMmgtMXoiLz4NCiAgPHBhdGggZmlsbD0iIzYxMzU0NyIgZD0iTTEzMiA0NXYtMmgxdi0yaDF2LTJoMXYyaDF2MmgxdjJ6Ii8+DQogIDxwYXRoIGZpbGw9IiNlMDZiNGYiIGQ9Ik0xMTggNDNoMXYtMmgxdi0yaDF2M2gxdjFoMXYyaC01eiIvPg0KICA8cGF0aCBmaWxsPSIjZmZkZTdiIiBkPSJNMTE5IDQzaDF2LTFoMXYxaDF2MmgtM3ptMi02aDF2MWgtMXptLTMtMmgxdjFoLTF6Ii8+DQogIDxwYXRoIGZpbGw9IiNlNzkwNTQiIGQ9Ik0xMTcgNDVoN3YxaC03em0tMiAyaDZ2MWgtNnptNyAxaDR2MWgtNHoiLz4NCiAgPGcgZmlsbD0iIzIwMWUyYiI+DQogICAgPHVzZSBocmVmPSIjZmlyIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSg5NiAyOSkgc2NhbGUoMS4yNSkiLz4NCiAgICA8dXNlIGhyZWY9IiNmaXIiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDE1MCAyNCkgc2NhbGUoMS44KSIvPg0KICAgIDx1c2UgaHJlZj0iI2ZpciIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMTU4IDI5KSBzY2FsZSgxLjMpIi8+DQogIDwvZz4NCjwvc3ZnPg0K\") right bottom / cover no-repeat;\n  border-bottom: 1px solid var(--line);\n  text-shadow: 0 1px 3px #201423;\n}\n.scenery h2 { font-size: 21px; line-height: 1.35; }\n.scenery .status { font-size: 13px; }\n.scenery p { color: #f5dcca; font-size: 12px; }\n.overline, .eyebrow { color: var(--gold); font-weight: 650; font-size: 12px; letter-spacing: .06em; }\n.overline { font: 600 11px/1.6 Consolas, monospace; letter-spacing: .12em; }\n#welcome .pad > p { font-size: 13px; color: #e5d2cc; }\n#shortcuts { padding-bottom: 6px; }\n#shortcuts p { margin: 4px 0 10px; }\n.shortcut { width: 100%; min-height: 46px; border-top: 1px solid var(--line); border-radius: 0; }\n.shortcut svg:last-child { margin-left: auto; width: 16px; color: var(--muted); }\n.shortcut:hover { color: var(--gold); }\nprogress { display: block; width: 100%; height: 6px; border: 0; appearance: none; border-radius: 5px; overflow: hidden; }\nprogress::-webkit-progress-bar { background: #18131c; }\nprogress::-webkit-progress-value { background: var(--mint); border-radius: 5px; }\n#bagBar::-webkit-progress-value { background: var(--gold); }\n#bagBar[data-tone=\"warn\"]::-webkit-progress-value { background: var(--red); }\n.clock { font-family: Consolas, monospace; font-size: 13px; }\n#record .metrics + .hint, #queueItems { margin-top: -5px; }\n#notifications .heading { margin-bottom: 5px; }\n#notifications p { margin-top: 7px; }\n.switch { min-height: 43px; font-size: 14px; color: var(--ink); }\n.switch + .switch { border-top: 1px solid #463744; }\n.switch:has(:disabled) { opacity: .66; cursor: default; }\n.switch input {\n  appearance: none;\n  border: 1px solid #806b7c;\n  background: #493b4a;\n  border-radius: 12px;\n  width: 37px;\n  height: 22px;\n  margin: 0;\n  padding: 3px;\n  cursor: inherit;\n}\n.switch input::before {\n  content: \"\";\n  display: block;\n  border-radius: 50%;\n  width: 14px;\n  height: 14px;\n  background: #efe2dd;\n  transition: transform 140ms ease;\n}\n.switch input:checked { background: var(--mint); border-color: var(--mint); }\n.switch input:checked::before { background: #1e3930; transform: translateX(15px); }\n.source {\n  background: linear-gradient(112deg, #403039 0%, var(--card) 85%);\n  border-color: #715044;\n  gap: 7px;\n}\n.source h2 { margin-top: 3px; font-size: 16px; }\n#marketSync { border-top: 1px solid var(--line); padding-top: 8px; }\n#marketSync .heading { gap: 6px 14px; flex-wrap: wrap; }\n#marketSync .switch { flex: 1 1 auto; min-height: 44px; }\n#marketSync button { min-height: 44px; }\n#syncState { margin: 6px 0 2px; }\n.compact { font-size: 13px; flex: none; min-height: 40px; padding: 6px 10px; border-color: #976a50; color: var(--gold); }\n.primary.compact { background: var(--gold); color: #332232; border-color: var(--gold); }\nsummary { color: var(--gold); cursor: pointer; line-height: 1.55; font-size: 13px; font-weight: 600; padding-block: 9px; }\ndetails.pad { padding-block: 6px; }\ndetails[open] > .stack { margin-block: 6px 10px; }\nsummary:focus-visible { outline-offset: -2px; }\n.choice-row, .ingredient { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 10px; align-items: center; }\n.choice-row, #pickerRows > button, .ingredient, .leader { border-top: 1px solid var(--line); }\n.choice, .leader {\n  display: grid;\n  justify-content: stretch;\n  text-align: left;\n  padding: 10px 4px;\n  width: 100%;\n  gap: 3px;\n  border: 0;\n  border-radius: 0;\n  background: none;\n}\n.choice strong { color: var(--ink); font-size: 15px; }\n.choice small, .ingredient small { font-size: 12px; font-weight: 400; }\n.pick-button { font-size: 12px; padding-inline: 8px; min-width: 60px; }\n.pick-button[aria-pressed=\"true\"], #salePrices [aria-pressed=\"true\"] { border-color: var(--mint); color: var(--mint); background: #a3de9a0f; }\n#batchScale { align-items: end; }\n.ingredient { padding-block: 9px; font-size: 13px; grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.ingredient span { text-align: right; }\n.ingredient small { grid-column: 1 / -1; }\n#batchOffers .offer { border-radius: 6px; padding: 6px 9px; background: var(--field); min-height: 40px; font-weight: 400; }\n#batchOffers button.offer { border: 1px solid var(--line); }\n#batchOffers button.offer:hover { border-color: var(--gold); }\n#batchResults .actions > button { flex: 1; }\n#salePrices > button { padding-inline: 4px; }\n#levelPlans { border-top: 1px solid var(--line); padding-top: 7px; font-size: 13px; white-space: pre-line; }\nlabel:not(.switch) { display: grid; gap: 5px; font-size: 13px; }\n.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }\n.three { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }\ninput:not([type=\"checkbox\"]), select {\n  display: block;\n  padding: 9px 10px;\n  min-height: 40px;\n  font-size: 14px;\n  background: var(--field);\n  border: 1px solid #5c495b;\n  color: var(--ink);\n  border-radius: 7px;\n  width: 100%;\n  min-width: 0;\n  line-height: 1.4;\n  scroll-margin-top: 125px;\n}\ninput::placeholder { color: #aa97a7; }\ninput:not([type=\"checkbox\"])[aria-invalid=\"true\"] { border-color: var(--red); }\n.segmented { display: flex; gap: 4px; padding: 3px; background: var(--field); border-radius: 9px; }\n.segmented button { flex: 1; min-height: 36px; font-size: 13px; color: var(--muted); }\n.segmented [aria-pressed=\"true\"] { color: var(--gold); background: #4c3943; }\n.results { gap: 9px; border-color: #695143; }\n.results .metrics { margin-block: 4px; }\n.material { padding: 12px 0; border-top: 1px solid var(--line); }\n.material:last-child { padding-bottom: 0; }\n.material strong { flex: none; font-size: 13px; }\n.product-fields { display: grid; grid-template-columns: minmax(0, 1fr) 92px; gap: 10px; }\nselect { cursor: pointer; padding-right: 4px; }\n.material select { flex: none; width: 69px; font-size: 13px; padding-left: 6px; }\n.material .heading { gap: 5px; }\n.material [data-material-price] { margin: 0; border: 1px solid var(--line); }\n.dashed { border-style: dashed; background: transparent; color: var(--gold); }\n#quoteButtons button { display: grid; gap: 3px; font-size: 13px; padding: 8px 5px; }\n#quoteButtons strong { color: var(--gold); font-size: 17px; }\n#quoteButtons [data-quote=\"bid\"] strong { color: var(--mint); }\n#quoteButtons small { font-size: 12px; font-weight: 400; }\n.price-grid { display: grid; grid-template-columns: minmax(0,1.32fr) repeat(2,minmax(0,1fr)); gap: 4px; align-items: center; }\n.column-labels { font-size: 12px; color: var(--muted); margin-top: 2px; }\n.column-labels span:not(:first-child) { text-align: center; }\n.price-row, .stock-row { padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 13px; }\n.price-row:first-child, .stock-row:first-child { border-top: 1px solid var(--line); }\n.price-row button {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 1px;\n  color: var(--gold);\n  padding: 5px 3px;\n  min-height: 45px;\n  font-size: 14px;\n  border: 1px solid var(--line);\n  background: var(--field);\n}\n.price-row button:last-child { color: var(--mint); }\n.price-row button:disabled { background: none; border-color: transparent; color: var(--muted); }\n.price-row .link, .stock-row .link {\n  display: block;\n  min-height: 30px;\n  width: 100%;\n  text-align: left;\n  font-size: 13px;\n  color: var(--ink);\n  background: transparent;\n  border: 0;\n  padding: 0;\n  margin: 0;\n}\n.price-row small, .stock-row small, .stock-sources small { font-size: 11px; display: block; font-weight: 400; }\n.price-row > div { padding-right: 2px; }\n.price-row strong, .stock-row b { font-weight: 600; }\n.price-row .muted { color: var(--muted); }\n.balance h2 { color: var(--gold); font-size: 26px; letter-spacing: 0; }\n.balance { min-height: 122px; }\n.stock-sources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }\n.stock-sources > div { padding: 8px 10px; background: var(--field); border-radius: 8px; font-size: 13px; }\n.stock-sources .status { color: var(--ink); justify-content: space-between; }\n.stock-sources .status::before { display: none; }\n.stock-row .line { align-items: start; }\n.stock-row .line > div:last-child { text-align: right; flex-shrink: 0; max-width: 46%; }\n.stock-row > small { margin-top: 4px; }\n.rank-card { gap: 8px; }\n.rank-card.winner { border-color: #ac8153; background: linear-gradient(112deg, #423139, var(--card) 78%); }\n.rank-card h2 { display: block; }\n.rank-label { font-size: 13px; }\n.rank-label small { color: var(--muted); }\n.rank-price { background: var(--field); border-left: 3px solid var(--line); }\n.rank-price.selected { border-left-color: var(--gold); }\n.rank-price .rank-amount {\n  width: 100%; display: grid; text-align: left; justify-content: stretch; gap: 2px;\n  background: transparent; border: 0; padding: 8px 10px; font-size: 14px;\n}\n.rank-amount .line { flex-wrap: wrap; }\n.rank-amount .line strong { font-size: 16px; }\n.rank-rates { display: flex; gap: 3px 14px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }\n.rank-price.selected .rank-rates > :last-child { color: var(--gold); }\n.rank-card .rank-score { font-size: 17px; color: var(--gold); }\n.rank-label { flex-wrap: wrap; }\n.rank-amount strong::after { content: \" ▾\"; color: var(--muted); font-size: 13px; }\n.rank-amount[aria-expanded=true] strong::after { content: \" ▴\"; }\n.rank-amount small, .rank-formula, .rank-market { font-size: 13px; font-weight: 400; }\n.rank-amount small:not(.gold), .rank-market p { color: var(--muted); }\n.rank-formula { padding: 8px 10px; border-top: 1px solid var(--line); line-height: 1.7; }\n.rank-market { display: grid; gap: 2px; }\n.rank-market strong { font-size: 14px; }\n.rank-market p[data-tone=warn] { color: var(--red); }\n.rank-card .actions { gap: 12px; justify-content: flex-end; flex-wrap: wrap; }\n.rank-card .actions button { flex: none; }\n.rank-card .actions .remove-option { color: var(--muted); }\n.rank-card .actions > :first-child { margin-right: auto; }\n#rankLinks { justify-content: space-between; flex-wrap: wrap; }\n#rankLinks > button { flex: none; margin: 0; padding: 0; }\n.leader { grid-template-columns: minmax(3em, auto) minmax(0, 1fr) auto; gap: 10px; font-size: 13px; }\n.leader b { color: var(--muted); }\n.leader strong { text-align: right; }\n.empty-note { padding: 20px 10px; text-align: center; color: var(--muted); font-size: 13px; background: var(--field); border-radius: 8px; }\n#recipeCard { container: atlas / inline-size; }\n#atlasLayout { align-items: start; }\n#atlasLayout[data-detail] #atlasIndex { display: none; }\n#atlasIndex { container: shelf / inline-size; }\n#atlasIndex .fields, #giftFilters, #adventureFilter { gap: 6px; }\n#atlasUsesFilter { grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }\n#atlasScope { width: auto; }\n#recipeLevel { width: auto; max-width: 48%; }\n#recipeHint { font-size: 12px; }\n#atlasHelp { text-align: center; }\nkbd { padding: 1px 5px; font-family: inherit; font-size: 12px; font-weight: 600; line-height: 1.2; color: var(--gold); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; }\n.atlas-grid, .flow-inputs { display: grid; gap: 6px; grid-template-columns: repeat(4, minmax(0, 1fr)); }\n.atlas-grid > :not(.item-tile) { grid-column: 1 / -1; }\n.item-tile {\n  position: relative;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  min-width: 0;\n  padding: 8px 3px 6px;\n  font-size: 13px;\n  font-weight: 600;\n  line-height: 1.27;\n  background: linear-gradient(155deg, #ffffff08, transparent 70%), var(--field);\n  border-color: var(--line);\n  box-shadow: inset 0 1px #ffffff09, inset 0 -2px #0002;\n}\n.item-tile[aria-current], .item-tile:hover:not(:disabled) { border-color: var(--gold); box-shadow: inset 0 0 0 1px #efc77533; }\n.item-tile[aria-current] { background: color-mix(in srgb, var(--gold) 11%, var(--field)); }\n.item-emblem {\n  --tint: var(--gold);\n  position: relative;\n  display: grid;\n  place-items: center;\n  flex: none;\n  width: 36px;\n  height: 36px;\n  border: 1px solid color-mix(in srgb, var(--tint) 28%, var(--line));\n  border-radius: 9px;\n  background: radial-gradient(ellipse at 50% 75%, color-mix(in srgb, var(--tint) 18%, transparent), transparent 90%), #120f183b;\n  box-shadow: inset 0 2px 5px #10081152;\n  font-size: 17px;\n  color: var(--tint);\n}\n.item-emblem[data-hue=\"mint\"] { --tint: var(--mint); }\n.item-emblem[data-hue=\"sky\"] { --tint: #9fd5f9; }\n.item-emblem[data-hue=\"rose\"] { --tint: #ffa694; }\n.item-emblem[data-hue=\"lilac\"] { --tint: #d6b2ff; }\n.item-emblem svg { width: 25px; height: 25px; stroke-width: 1.55; color: inherit; filter: drop-shadow(0 2px 1px #1509148f); }\n.item-emblem img { width: 30px; height: 30px; object-fit: contain; image-rendering: pixelated; }\n.item-emblem b {\n  position: absolute;\n  bottom: -4px;\n  right: -8px;\n  min-width: 18px;\n  padding: 0 3px;\n  background: #160f1aeb;\n  color: #fff2d8;\n  border: 1px solid var(--line);\n  font-size: 12px;\n  line-height: 1.3;\n  border-radius: 5px;\n}\n.tile-star { position: absolute; right: 3px; top: 1px; color: var(--gold); font-size: 12px; text-shadow: 0 1px 3px #1d0f1a; }\n.tile-title { margin-top: 2px; max-width: 100%; }\n.item-tile small { margin-top: auto; font-weight: 400; font-size: 11.5px; }\n.item-tile[data-supply=\"missing\"] small { color: var(--red); }\n.item-tile[data-supply=\"ready\"] small { color: var(--mint); }\n.atlas-pager { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px; text-align: center; align-items: center; }\n.atlas-pager button { min-width: 44px; }\n#atlasPager button { font-size: 22px; line-height: 1; }\n.atlas-pager select { text-align: center; font-variant-numeric: tabular-nums; }\n.atlas-trail { gap: 5px; }\n.atlas-trail .link { margin-inline: 0; padding-inline: 2px; }\n.atlas-trail .link:first-child { flex-shrink: 1; text-align: left; justify-content: start; }\n.atlas-star[aria-pressed=\"true\"], #wr-panel .atlas-star[aria-pressed=\"true\"] { color: var(--gold); border-color: var(--gold); }\n.atlas-hero, .atlas-formula, .atlas-relations {\n  padding: 11px;\n  border: 1px solid var(--line);\n  border-radius: 10px;\n  background-color: color-mix(in srgb, var(--field) 46%, transparent);\n}\n.atlas-hero { background: linear-gradient(115deg, #e9a95f14, transparent 72%), var(--field); border-color: color-mix(in srgb, var(--gold) 23%, var(--line)); }\n.atlas-hero h2 { font-size: 17px; color: var(--gold); }\n.atlas-hero .heading { flex-wrap: wrap; }\n.atlas-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; }\n.atlas-actions .link { margin: 0; padding-inline: 5px; }\n.atlas-actions .link + .link { border-left: 1px solid var(--line); padding-left: 10px; }\n.atlas-prices { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding-block: 4px; }\n.atlas-prices > div { display: grid; gap: 2px; text-align: center; }\n.atlas-prices > div + div { border-left: 1px solid var(--line); }\n.atlas-prices strong { font-size: 14px; }\n.atlas-prices > :first-child strong { color: var(--gold); }\n.atlas-prices > :nth-child(2) strong { color: var(--mint); }\n.atlas-formula .heading { font-size: 13px; flex-wrap: wrap; }\n.recipe-flow { display: grid; grid-template-columns: minmax(0, 1fr) 23px minmax(104px, 28%); align-items: stretch; gap: 5px; }\n.flow-inputs { grid-template-columns: repeat(auto-fit, minmax(min(110px, 100%), 1fr)); }\n.recipe-flow .item-tile { container: recipe-item / inline-size; min-height: 90px; }\n.recipe-flow small { display: flex; flex-wrap: wrap; justify-content: center; margin-top: 0; font-size: 12px; line-height: 1.5; }\n@container recipe-item (max-width: 175px) {\n  .recipe-flow small { flex-direction: column; align-items: center; }\n  .recipe-flow .separator { display: none; }\n}\n.flow-arrow { align-self: center; color: var(--gold); font-size: 22px; text-align: center; }\n.recipe-flow > .item-tile { background-color: color-mix(in srgb, var(--gold) 9%, var(--field)); border-color: color-mix(in srgb, var(--gold) 48%, var(--line)); }\n.atlas-formula .actions, .travel-card .actions { gap: 6px; flex-wrap: wrap; }\n.atlas-formula .actions > button, .travel-card .actions > button { flex: 1 0 auto; min-width: 0; padding-inline: 6px; }\n.atlas-tags { display: flex; flex-wrap: wrap; gap: 6px; }\n.journal-tag { padding: 4px 9px; font-size: 13px; color: var(--mint); background: var(--field); border-color: var(--line); }\n.atlas-related { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; font-size: 13px; text-align: left; padding: 8px; background: var(--field); border-color: var(--line); }\n.choice-row .atlas-related { flex-wrap: nowrap; justify-content: flex-start; border: 0; background: transparent; padding-inline: 0; }\n.atlas-related small, .travel-line small { display: block; font-weight: 400; font-size: 12px; }\n.route-alert {\n  padding: 10px 12px;\n  text-align: left;\n  justify-content: flex-start;\n  white-space: pre-line;\n  border: 1px solid color-mix(in srgb, var(--mint) 32%, var(--line));\n  background: linear-gradient(100deg, #72c5a21a, transparent), var(--field);\n  color: var(--mint);\n  font-size: 13px;\n  line-height: 1.65;\n}\n#adventureNav { border: 1px solid var(--line); }\n#adventureNav button { min-height: 40px; }\n#adventureTools { container: travel / inline-size; background: linear-gradient(135deg, #ffce8209, transparent 55%), var(--card); }\n#adventureFilter { grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); }\n@container travel (max-width: 350px) {\n  #adventureFilter { grid-template-columns: minmax(0, 1fr); }\n}\n#adventureBody { align-items: start; }\n.travel-card { min-width: 0; }\n.travel-card .heading { flex-wrap: wrap; }\n.travel-card .heading > small { font-size: 13px; }\n.travel-card > .link { margin: 0; padding: 2px 0; justify-self: start; text-align: left; }\n.travel-line { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 13px; padding-block: 3px; }\n.travel-line + .travel-line { border-top: 1px solid var(--line); padding-top: 8px; }\n.travel-line > * { min-width: 0; }\n.travel-line > :nth-child(2) { flex: none; max-width: 46%; text-align: right; }\n.travel-line small { margin-top: 2px; line-height: 1.6; }\n.travel-line .link, .ingredient .link { display: block; text-align: left; padding-inline: 0; margin-inline: 0; max-width: 100%; white-space: normal; }\n.travel-line > .link:nth-child(2) { text-align: right; max-width: 55%; }\n.travel-label { padding-inline: 4px; color: var(--gold); }\n@container atlas (min-width: 620px) {\n  #atlasLayout[data-detail] { grid-template-columns: minmax(264px, .91fr) minmax(0, 1.15fr); gap: 18px; }\n  #atlasLayout[data-detail] #atlasIndex { display: grid; }\n}\n@container shelf (max-width: 279px) {\n  .atlas-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }\n}\n@container shelf (min-width: 530px) {\n  .atlas-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }\n  .item-tile { padding-block: 12px; }\n}\n@container atlas (max-width: 345px) {\n  .atlas-prices { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 8px; }\n  .atlas-prices > div:nth-child(3) { border-left: none; }\n}\n@container atlas (max-width: 300px) {\n  .atlas-hero, .atlas-formula, .atlas-relations { padding: 8px; }\n  .atlas-hero h2 { font-size: 15px; }\n  .recipe-flow { grid-template-columns: minmax(0, 1fr) 17px 40%; gap: 3px; }\n  .flow-inputs { gap: 4px; }\n  .item-tile { font-size: 12px; }\n  .flow-arrow { font-size: 17px; }\n}\n#guide .stack { gap: 10px; }\ndialog { padding: var(--pad); color: var(--ink); width: min(90vw, 430px); overflow: auto; font-size: 13px; }\ndialog .heading { margin-bottom: 12px; }\ndialog a { justify-content: center; min-height: 38px; }\ndialog::backdrop { background: #0e0914b0; }\n#picker[open] { display: grid; grid-template-rows: auto auto minmax(0, 1fr); max-height: min(85dvh, 660px); width: min(94vw, 460px); }\n#pickerList { min-height: 0; margin-top: 12px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }\n#pickerMore { width: 100%; }\n#pickerList .choice:focus-visible { outline-offset: -2px; }\n#toast {\n  position: fixed;\n  z-index: 3;\n  bottom: 18px;\n  left: 50%;\n  transform: translateX(-50%);\n  width: max-content;\n  max-width: 90vw;\n  padding: 10px 16px;\n  border-radius: 10px;\n  box-shadow: 0 4px 20px #180f1fcc;\n  color: #2b2028;\n  background: #ffe5b6;\n  font-size: 13px;\n  font-weight: 600;\n  pointer-events: none;\n}\n@media (max-width: 340px) {\n  .bar, nav button { gap: 4px; }\n  h1 { font-size: 16px; }\n  .bar img { width: 26px; height: 26px; }\n  .metrics { gap: 5px; }\n  .metrics > div + div { padding-left: 6px; }\n  .metrics span { font-size: 11px; }\n  .scenery { padding-right: 27%; }\n  .scenery h2 { font-size: 19px; }\n  .price-row button { font-size: 13px; }\n  .material .heading { flex-wrap: wrap; }\n  .material .heading input { flex: 1; min-width: 74px; }\n  .material .heading select { width: 61px; }\n  .material strong { font-size: 12px; }\n  .stock-sources > div { padding: 7px; }\n}\n@media (max-width: 290px) {\n  nav button { flex-direction: column; gap: 2px; font-size: 12px; padding: 6px 0; }\n  .bar img { display: none; }\n  .metrics strong { font-size: 14px; }\n  .actions { flex-direction: column; align-items: stretch; }\n  .heading { flex-wrap: wrap; }\n}\n@media (prefers-reduced-motion: reduce) {\n  *, *::before { transition: none !important; }\n}\n:host {\n  position: fixed;\n  z-index: 2147483600;\n  inset: 0 0 auto auto;\n  width: 0;\n  height: 0;\n  isolation: isolate;\n  --wr-vh: 100vh;\n  --wr-y: 0px;\n  --edge: clamp(5px, 1.2vw, 14px);\n  --safe-top: max(var(--edge), env(safe-area-inset-top, 0px));\n  --safe-bottom: max(var(--edge), env(safe-area-inset-bottom, 0px));\n  --safe-left: max(var(--edge), env(safe-area-inset-left, 0px));\n  --safe-right: max(var(--edge), env(safe-area-inset-right, 0px));\n  --free-space: calc(var(--wr-vh) - var(--safe-top) - var(--safe-bottom));\n  --panel-width: min(402px, 100vw - var(--safe-left) - var(--safe-right));\n  --pad: clamp(12px, 4vw, 16px);\n  -webkit-text-size-adjust: 100%;\n  text-size-adjust: 100%;\n}\n@supports (height: 100dvh) { :host { --wr-vh: 100dvh; } }\n#wr-launcher, #wr-panel {\n  position: fixed;\n  right: var(--safe-right);\n  pointer-events: auto;\n  box-shadow: 0 12px 42px #0f081766, 0 3px 9px #120c1680;\n}\n:host([data-side=\"left\"]) :is(#wr-launcher, #wr-panel) { right: auto; left: var(--safe-left); }\n#wr-launcher {\n  top: clamp(var(--wr-y) + var(--safe-top) + 38px, var(--anchor, var(--wr-y) + var(--wr-vh) * .75), var(--wr-y) + var(--wr-vh) - var(--safe-bottom) - 38px);\n  transform: translateY(-50%);\n  touch-action: none;\n  -webkit-user-select: none;\n  user-select: none;\n  -webkit-touch-callout: none;\n  flex-direction: column;\n  padding: 9px 6px;\n  gap: 4px;\n  background: #302431;\n  border-color: #a57a50;\n  border-radius: 13px;\n  color: var(--gold);\n  font-size: 13px;\n  letter-spacing: 1px;\n  min-width: 46px;\n}\n#wr-launcher:hover { background: #50353d; border-color: var(--gold); }\n#wr-launcher img { width: 28px; height: 28px; image-rendering: pixelated; pointer-events: none; }\n#wr-panel {\n  top: calc(var(--wr-y) + var(--safe-top));\n  height: var(--free-space);\n  max-height: 870px;\n  width: var(--panel-width);\n  background: var(--bg);\n  overflow: hidden auto;\n  -webkit-user-select: text;\n  user-select: text;\n  overscroll-behavior: contain;\n  scrollbar-width: thin;\n  scrollbar-color: #6f5364 transparent;\n  scroll-padding-top: 115px;\n  border: 1px solid #79565a;\n  border-radius: 15px;\n}\n#wr-panel .bar { gap: 4px; }\n#wr-panel .icon-button { margin-right: -3px; }\n#wr-panel .bar img { margin-right: 4px; }\n#wr-panel main { padding-inline: 12px; }\n#wr-panel :is(input, select) { scroll-margin-top: 10px; }\n#wr-panel :is(button, .button, .switch) { touch-action: manipulation; }\n#wr-panel dialog {\n  max-height: var(--free-space);\n  top: var(--wr-y);\n  overscroll-behavior: contain;\n}\n#wr-panel #picker { max-height: min(var(--free-space), 660px); }\n#wr-panel #toast {\n  left: var(--toast-x, 50vw);\n  top: var(--toast-y, 75vh);\n  bottom: auto;\n  transform: translate(-50%, -100%);\n  max-width: calc(var(--panel-width) - 30px);\n}\n#wr-panel[data-wr-narrow] .bar { gap: 2px; padding-inline: 9px; }\n#wr-panel[data-wr-narrow] .bar img { display: none; }\n#wr-panel[data-wr-narrow] .bar h1 { font-size: 16px; letter-spacing: .03em; }\n#wr-panel[data-wr-narrow] .bar:has(#exitDemo:not([hidden])) #connection { display: none; }\n#wr-panel[data-wr-narrow] .material .heading { flex-wrap: wrap; }\n#wr-panel[data-wr-narrow] .material .heading input { flex: 1; min-width: 75px; }\n#wr-panel[data-wr-narrow] .material .heading strong { font-size: 12px; max-width: 40%; }\n#wr-panel[data-wr-narrow] .stock-sources > div { padding-inline: 7px; }\n#wr-panel[data-wr-narrow] nav button { font-size: 12px; }\n@media (pointer: coarse), (max-width: 700px), (max-height: 500px) {\n  #wr-panel :is(button, .button, .switch, summary) { min-height: 44px; }\n  #wr-panel .icon-button { width: 44px; margin-right: 0; }\n  #wr-panel .link { min-width: 44px; }\n  #wr-panel .bar { padding-block: 3px; }\n  #wr-panel :is(input:not([type=\"checkbox\"]), select) { font-size: 16px; min-height: 44px; padding-inline: 7px; }\n  #wr-panel .material select { width: 74px; padding-inline: 3px; }\n  #wr-panel .material .heading { gap: 4px; }\n  #wr-panel .switch input { flex-shrink: 0; }\n  #wr-panel nav button { min-height: 52px; }\n  #wr-panel .hint { font-size: 13px; }\n  #wr-panel .rank-card .actions { gap: 5px; }\n  #wr-panel .fields > label { min-width: 0; }\n}\n#wr-panel[data-wr-short] { scroll-padding-top: 92px; }\n#wr-panel[data-wr-short] .bar { padding-block: 0; }\n#wr-panel[data-wr-short] nav button { min-height: 44px; }\n#wr-panel[data-wr-short] nav svg { display: none; }\n#wr-panel[data-wr-tiny] { scroll-padding-top: 48px; }\n#wr-panel[data-wr-tiny] header { display: flex; align-items: center; }\n#wr-panel[data-wr-tiny] .bar { order: 1; padding: 0; }\n#wr-panel[data-wr-tiny] .bar > :not(#collapse) { display: none; }\n#wr-panel[data-wr-tiny] nav { flex: 1; padding: 0; gap: 0; }\n@media (max-width: 315px) {\n  #wr-panel .bar { flex-wrap: wrap; }\n  #wr-panel .status { white-space: normal; }\n}\n:host {\n  --bg: var(--ui-window, #291f28);\n  --card: var(--ui-block, #32252e);\n  --field: var(--ui-input, #1c141b);\n  --line: var(--ui-border, #59463f);\n  --ink: var(--ui-text, #f5e1c6);\n  --muted: var(--ui-text-soft, #c3ae98);\n  --gold: var(--ui-accent, #ddb96d);\n  --mint: var(--up, #b0e888);\n  --red: var(--bad-on-wood, #ff9876);\n  --wood: var(--ui-btn, #503c32);\n  --panel-width: min(522px, 100vw - var(--safe-left) - var(--safe-right));\n  font-family: Cubic11, \"Microsoft YaHei UI\", \"PingFang SC\", sans-serif;\n}\n:host([data-variant=\"native\"]) #wr-panel {\n  right: auto;\n  --panel-width: var(--board-width);\n  top: var(--board-top);\n  left: var(--board-left);\n  height: var(--board-height);\n  max-height: none;\n  border: 2px solid var(--line);\n  border-radius: 3px;\n  box-shadow: inset 0 0 0 1px #190f18, 0 5px 0 #170d14a8, 0 12px 50px #10091275;\n  scrollbar-color: var(--wood) var(--field);\n}\n:host([data-variant=\"native\"]) #wr-panel[data-wr-phone] {\n  border-radius: 0;\n  box-shadow: none;\n  padding-top: env(safe-area-inset-top, 0px);\n}\n#wr-panel[data-wr-phone] :is(.bar img, #wr-resize),\n#wr-panel:not([data-wr-phone]) #wr-back { display: none; }\n#wr-panel[data-wr-phone] #wr-back { margin: 0 6px 0 0; padding: 0; min-height: 44px; font-size: 15px; }\n#wr-panel:not([data-wr-phone]) .bar { cursor: move; user-select: none; touch-action: none; }\n#wr-panel .bar img { pointer-events: none; }\n#wr-panel #wr-reset { margin: 0; }\n#wr-resize {\n  position: fixed;\n  left: calc(var(--board-left) + var(--board-width) - 21px);\n  top: calc(var(--board-top) + var(--board-height) - 21px);\n  width: 19px;\n  height: 19px;\n  background: linear-gradient(135deg, transparent 55%, var(--gold) 56% 61%, transparent 62% 72%, var(--gold) 73% 78%, transparent 79%);\n  cursor: nwse-resize;\n  touch-action: none;\n}\n#wr-launcher { background: var(--card); border: 2px solid var(--wood); border-radius: 4px; }\n#wr-panel main { max-width: 1040px; margin-inline: auto; container: pages / inline-size; }\n#wr-panel .bar { background: var(--card); padding-block: 4px; border-bottom: 1px solid var(--line); }\n#wr-panel h1 { color: var(--gold); font-size: 17px; }\n#wr-panel #collapse { color: var(--gold); }\n#wr-panel nav { background: var(--field); padding: 0; gap: 0; }\n#wr-panel nav button { min-height: 46px; flex-direction: row; gap: 6px; border-radius: 0; }\n#wr-panel nav button + button { border-left: 1px solid var(--line); }\n#wr-panel nav button[aria-selected=\"true\"] { background: var(--wood); color: var(--ink); }\n#wr-panel[data-wr-narrow] nav svg { display: none; }\n.card, .segmented, .stock-sources > div, .empty-note, dialog, #toast, button, .button,\ninput:not([type=\"checkbox\"]), select { border-radius: 2px; box-shadow: none; }\n.card, .switch + .switch, input:not([type=\"checkbox\"]), select { border-color: var(--line); }\n.stack, section { gap: 10px; }\n.stack.small-gap, .source { gap: 6px; }\n.source, .rank-card.winner, .results {\n  background: var(--card);\n  border-color: var(--wood);\n  box-shadow: inset 3px 0 var(--gold);\n}\nbutton:not(.rank-amount, .link, .icon-button, .shortcut, .primary, .choice, .leader, .offer, .item-tile, .atlas-related, .journal-tag, .route-alert, nav button, .segmented button, .price-row button) {\n  background: var(--wood);\n  color: var(--ink);\n  border-color: var(--line);\n  box-shadow: inset 0 1px #ffffff15, inset 0 -2px #170f1880;\n}\nbutton:not(.primary, :disabled):hover { background-color: var(--wood); filter: brightness(1.12); }\n.primary { color: #271822; background: var(--gold); border-color: var(--gold); }\n.segmented [aria-pressed=\"true\"] { background: var(--wood); color: var(--ink); }\n#wr-panel .pick-button[aria-pressed=\"true\"], #wr-panel #salePrices [aria-pressed=\"true\"] { color: var(--mint); border-color: currentColor; }\n.scenery { min-height: 96px; border-top: 2px solid var(--wood); }\n.scenery h2, .scenery .eyebrow { color: #ffe3b3; }\nprogress { border-radius: 1px; }\nprogress::-moz-progress-bar { background: var(--mint); }\n@container pages (min-width: 680px) {\n  section { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }\n  #watchPane > :is(#welcome, #overview), #planPane .source, #recipeCard, #batchEditor,\n  #salePane > :is(.source, .segmented, #bookCard), #worthPane > :last-child, #rankRows { grid-column: 1 / -1; }\n  #rankRows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }\n  #adventurePane > *, #routeAlert { grid-column: 1 / -1; }\n  #adventureBody { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n  #adventureBody > :not(article), #adventureBody > :only-child { grid-column: 1 / -1; }\n  #rankPane > .hint, #rankMore, #rankRows .empty-note, #recipeRows .empty-note,\n  #rankPane:has(#skillLeaders[hidden]) > .source { grid-column: 1 / -1; }\n  #rankPane:has(#skillLeaders[hidden]) .fields { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); }\n  .scenery { padding-block: 12px; }\n}",
 "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAABqklEQVR42mNkwAHUJJT+MwwicOvFPUZs4kwMQxwMeQ+w4Eo2odrmg8qhqxkY/mNLTqNJaKABIzHJxkGMA84+8OoH1R3RUosoYGqaCRd+q6+eHC2FBmcphAvQOtkwaNkixJcjKbp2mGDSGk1CQ6IUolpSQQZIyYYogJSc1CNOjCahwVkKIVdY1AM/R2NgtCLDBVxmZWIV35M2HcGeyY5Qn044OX1edAjO5jVhxGrOaBIa0kkIOdlkHroAZ0+3M8CqBldyMjfGnlROnkWUhOYMP0ZLoaGVhMyNf2CNSlzJBkVv2Uw428gH0aaajiM5oZRaSEmrWgApTO9yIdQYf0OI7x9NQkOgFEJONsjJAxdATjbIAKWkwlHxVeNIfiju2XJytBQa/D0yp7kVWBWdwxF9xABcSQLZTGQ1xNj1Yf3+0SQ0OJOQQKAj2Qa9uXAPzhYxUCLbnLQiSzh7Vt/x0SQ0PJrTuJIHsjglyQk52ZCanEaT0KAqhf4oytPN4qpF0WTr7bJtG01CgycJMeCYZqVncsKVtNriliKKy/sPGUanWQd9Ehpd7DGahEgHANtakCKSj5PQAAAAAElFTkSuQmCC",
-":host {\n  all: initial;\n  display: block;\n  box-sizing: border-box;\n  grid-column: 1 / -1;\n  flex: none;\n  align-self: stretch;\n  min-width: 0;\n  pointer-events: auto;\n  --wr-line: var(--ui-border, #59463f);\n  --wr-gold: var(--ui-accent, #ddb96d);\n  --wr-soft: var(--ui-text-soft, #c6af9d);\n  color: var(--ui-text, #f6dfc2);\n  font: 14px/1.35 Cubic11, \"Microsoft YaHei UI\", \"PingFang SC\", sans-serif;\n  font-variant-numeric: tabular-nums;\n  container: strip / inline-size;\n}\n[hidden] { display: none !important; }\ndiv {\n  display: flex;\n  align-items: stretch;\n  background: var(--ui-input, #1c141b);\n  border-bottom: 1px solid var(--wr-line);\n}\nbutton {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  gap: 6px;\n  padding: 4px 10px;\n  min-width: 0;\n  min-height: 36px;\n  font: inherit;\n  color: inherit;\n  border: none;\n  background: transparent;\n  white-space: nowrap;\n  cursor: pointer;\n  -webkit-tap-highlight-color: transparent;\n  touch-action: manipulation;\n}\nbutton + button { border-left: 1px solid var(--wr-line); }\nbutton:disabled { opacity: .68; cursor: default; }\nbutton:focus-visible { outline: 2px solid var(--wr-gold); outline-offset: -2px; }\nbutton:not(:disabled):is(:hover, :focus-visible) { background: var(--ui-btn, #503c32); color: #fff3da; }\nbutton:active { filter: brightness(.85); }\n.home, .more { flex: none; color: var(--wr-gold); background: var(--ui-block, #32252e); }\n.home img { width: 21px; height: 21px; image-rendering: pixelated; pointer-events: none; }\n.more::after { content: \"\"; width: 5px; height: 5px; border: solid currentColor; border-width: 1px 1px 0 0; transform: rotate(45deg); }\n.metric { flex: 1 1 0; }\nspan { font-size: 13px; color: var(--wr-soft); }\nstrong { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; }\n[data-tone=\"gold\"] strong { color: var(--wr-gold); }\n[data-tone=\"good\"] strong { color: var(--up, #b0e888); }\n[data-tone=\"warn\"] strong { color: var(--bad-on-wood, #ff9c79); }\n:host([data-location=\"hud\"]) div { border: 1px solid var(--wr-line); }\n:host([data-location=\"hud\"]) button { padding-inline: 6px; }\n@media (pointer: coarse) {\n  button { min-height: 44px; }\n}\n@container strip (max-width: 490px) {\n  button { min-height: 44px; padding-inline: 8px; gap: 4px; }\n  .metric { flex-direction: column; gap: 0; padding-inline: 3px; }\n  span { font-size: 12px; }\n  strong { font-size: 14px; max-width: 100%; }\n}\n@container strip (max-width: 359px) {\n  .home img { display: none; }\n  .home, .more { padding-inline: 7px; min-width: 44px; }\n  .more::after { display: none; }\n}\n@container strip (max-width: 190px) {\n  :host([data-location=\"hud\"]) .home + .metric { display: none; }\n}\n@container strip (max-width: 126px) {\n  :host([data-location=\"hud\"]) .metric strong { display: none; }\n  :host([data-location=\"hud\"]) .metric span { color: inherit; font-size: 14px; }\n}\n@container strip (max-width: 91px) {\n  :host([data-location=\"hud\"]) .metric { display: none; }\n  :host([data-location=\"hud\"]) .home { flex: 1; }\n}");
+":host {\n  all: initial;\n  display: block;\n  box-sizing: border-box;\n  grid-column: 1 / -1;\n  flex: none;\n  align-self: stretch;\n  min-width: 0;\n  pointer-events: auto;\n  --wr-line: var(--ui-border, #59463f);\n  --wr-gold: var(--ui-accent, #ddb96d);\n  --wr-soft: var(--ui-text-soft, #c6af9d);\n  color: var(--ui-text, #f6dfc2);\n  font: 14px/1.35 Cubic11, \"Microsoft YaHei UI\", \"PingFang SC\", sans-serif;\n  font-variant-numeric: tabular-nums;\n  container: strip / inline-size;\n}\n[hidden] { display: none !important; }\ndiv {\n  display: flex;\n  align-items: stretch;\n  background: var(--ui-input, #1c141b);\n  border-bottom: 1px solid var(--wr-line);\n}\nbutton {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  gap: 6px;\n  padding: 4px 10px;\n  min-width: 0;\n  min-height: 36px;\n  font: inherit;\n  color: inherit;\n  border: none;\n  background: transparent;\n  white-space: nowrap;\n  cursor: pointer;\n  -webkit-tap-highlight-color: transparent;\n  touch-action: manipulation;\n}\nbutton + button { border-left: 1px solid var(--wr-line); }\nbutton:disabled { opacity: .68; cursor: default; }\nbutton:focus-visible { outline: 2px solid var(--wr-gold); outline-offset: -2px; }\nbutton:not(:disabled):is(:hover, :focus-visible) { background: var(--ui-btn, #503c32); color: #fff3da; }\nbutton:active { filter: brightness(.85); }\n.home, .more { flex: none; color: var(--wr-gold); background: var(--ui-block, #32252e); }\n.home img { width: 21px; height: 21px; image-rendering: pixelated; pointer-events: none; }\n.more::after { content: \"\"; width: 5px; height: 5px; border: solid currentColor; border-width: 1px 1px 0 0; transform: rotate(45deg); }\n.metric { flex: 1 1 0; }\nspan { font-size: 13px; color: var(--wr-soft); }\nstrong { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; }\n[data-tone=\"gold\"] strong { color: var(--wr-gold); }\n[data-tone=\"good\"] strong { color: var(--up, #b0e888); }\n[data-tone=\"warn\"] strong { color: var(--bad-on-wood, #ff9c79); }\n:host([data-location=\"hud\"]) div { border: 1px solid var(--wr-line); }\n:host([data-location=\"hud\"]) button { padding-inline: 6px; }\n:host([data-location=\"tabs\"]) {\n  flex: 1 1 0;\n  max-width: 76px;\n  min-width: 44px;\n  align-self: center;\n}\n:host([data-location=\"tabs\"]) div { background: transparent; border: none; }\n:host([data-location=\"tabs\"]) .home {\n  width: 100%;\n  min-height: 44px;\n  padding-inline: 0;\n  background: transparent;\n}\n:host([data-location=\"bank\"]) div { border-top: 1px solid var(--wr-line); border-bottom: none; }\n:host([data-location=\"bank\"]) .metric:first-child { flex-grow: 1.5; }\n@media (pointer: coarse) {\n  button { min-height: 44px; }\n}\n@container strip (max-width: 490px) {\n  button { min-height: 44px; padding-inline: 8px; gap: 4px; }\n  .metric { flex-direction: column; gap: 0; padding-inline: 3px; }\n  span { font-size: 12px; }\n  strong { font-size: 14px; max-width: 100%; }\n}\n@container strip (max-width: 359px) {\n  .home img { display: none; }\n  .home, .more { padding-inline: 7px; min-width: 44px; }\n  .more::after { display: none; }\n}\n@container strip (min-width: 64px) {\n  :host([data-location=\"tabs\"]) .home img { display: block; }\n}\n@container strip (max-width: 190px) {\n  :host([data-location=\"hud\"]) .home + .metric { display: none; }\n}\n@container strip (max-width: 126px) {\n  :host([data-location=\"hud\"]) .metric strong { display: none; }\n  :host([data-location=\"hud\"]) .metric span { color: inherit; font-size: 14px; }\n}\n@container strip (max-width: 91px) {\n  :host([data-location=\"hud\"]) .metric { display: none; }\n  :host([data-location=\"hud\"]) .home { flex: 1; }\n}");
 
 function parseValue(value, type = "decimal") {
   const raw = String(value ?? "").normalize("NFKC").trim();
@@ -2202,137 +2469,195 @@ function makeBatch(option, turns, book, owned) {
   };
 }
 
-function evaluateWork(option, book, side, target) {
-  const missing = [];
-  const notes = new Set();
-  const runs = target ? Math.max(1, Math.ceil(target / option.experience - 1e-9)) : Math.floor(3600 / option.seconds + 1e-9);
-  const time = runs * option.seconds;
-  if (option.locked) missing.push(option.locked);
-  if (!(runs > 0 && Number.isSafeInteger(runs) && time <= Number.MAX_SAFE_INTEGER)) missing.push("有效次数或耗时");
-  const priceOf = (item, direction, quantity, input = false) => {
-    const market = book.lookup(item);
-    if (direction === "merchant") {
-      if (market?.merchantEstimated) notes.add("商人价为估算");
-      if (!(market?.merchantRaw || market?.merchant)) missing.push(itemTitle(item) + (market?.merchantBlocked ? "：商人不收" : "：缺回收价"));
-      return market?.merchantRaw ?? market?.merchant;
-    }
-    const order = market?.[direction];
-    if (!order) {
-      missing.push(itemTitle(item) + (direction === "bid" ? "：缺右一收购价" : "：缺左一卖价"));
-      return null;
-    }
-    if (market.source === "list") notes.add("含未分级列表价");
-    if (input || direction === "bid") {
-      const label = input ? "材料" : "产物";
-      const depth = order.quantity ?? order.volume;
-      if (depth != null && depth < quantity) notes.add(label + (order.quantity == null ? "挂单总量不足" : "一档量不足"));
-      else if (order.quantity == null) notes.add(label + "一档量未知");
-    }
-    return order.price;
-  };
-  let cost = option.fee;
-  for (const row of option.materials) {
-    const price = priceOf(row, "ask", runs * row.need, true);
-    cost = price != null && cost != null ? cost + row.need * price : null;
+const rankKey = item => itemKey({ ...item, rarity: item.rarity || "rarity-0" });
+
+function craftIndex(options) {
+  const recipes = new Map();
+  for (const row of options) {
+    if (row.kind !== "制作" || row.special) continue;
+    const key = rankKey(row);
+    if (!recipes.has(key) || recipes.get(key).locked) recipes.set(key, row);
   }
-  const expenses = cost != null && Number.isSafeInteger(cost * runs) ? cost * runs : null;
+  return recipes;
+}
+
+// 按整批展开，余料在同一计划的其他分支复用，不折算成收入。
+function productionPlan(option, runs, recipes) {
+  const inputs = new Map();
+  const surplus = new Map();
+  const path = new Set();
+  const steps = [];
+  const missing = new Set();
+  let time = 0;
+  let fees = 0;
+  let experience = 0;
+  function craft(row, turns) {
+    const code = rankKey(row);
+    if (path.has(code)) return missing.add(row.name + "配方循环");
+    path.add(code);
+    if (row.locked) missing.add(row.name + " " + row.locked);
+    const fee = toMoney(row.fee);
+    const seconds = parseValue(row.seconds);
+    if (fee == null || !seconds || !Number.isSafeInteger(Math.ceil(turns))) missing.add(row.name + "制作参数无效");
+    fees += Math.round(fee * 100) * turns;
+    time += seconds * turns;
+    if (row === option || (option.skill && row.skill === option.skill)) {
+      experience += (parseValue(row.experience) ?? 0) * turns;
+    }
+    for (const item of row.materials) {
+      const key = rankKey(item);
+      const need = toCount(item.need) * turns;
+      if (!Number.isSafeInteger(need) || need <= 0) {
+        missing.add(item.name + "用量无效");
+        continue;
+      }
+      const recipe = recipes?.get(key);
+      if (!recipe) {
+        const prior = inputs.get(key);
+        inputs.set(key, { item, need: (prior?.need ?? 0) + need });
+        continue;
+      }
+      const remaining = need - (surplus.get(key) ?? 0);
+      const batches = Math.max(0, Math.ceil(remaining / recipe.output));
+      surplus.set(key, batches * recipe.output - remaining);
+      if (batches) craft(recipe, batches);
+    }
+    steps.push({ row, turns, fee, seconds });
+    path.delete(code);
+  }
+  craft(option, runs);
+  return { runs, time, experience, fees, steps, inputs: [...inputs.values()], missing };
+}
+
+function expectedPayment(quantity, payment) {
+  const count = Math.floor(quantity);
+  const low = count ? payment(count) : 0;
+  if (quantity === count) return low;
+  const high = payment(count + 1);
+  return low == null || high == null ? null : low + (high - low) * (quantity - count);
+}
+
+function saleRow(item, quantity, quote, side, fallback) {
+  const bid = quote?.bid;
+  const merchant = quote?.merchantBlocked ? null : quote?.merchantRaw ?? quote?.merchant;
+  const atBid = !bid ? (quote?.source && quote.source !== "merchant" ? 0 : null)
+    : bid.quantity == null ? null : Math.min(quantity, bid.quantity);
+  const marketNet = (price, count) => expectedPayment(count, n => estimateSale({ price, quantity: n }).net);
+  const toVendor = count => expectedPayment(count, n => merchantIncome(merchant, n));
+  const bidNet = atBid == null ? null : marketNet(bid?.price, atBid);
+  const merchantNet = toVendor(quantity);
+  const sameCount = atBid && toVendor(atBid);
+  const advantage = sameCount != null && bidNet != null ? sameCount - bidNet : null;
+  const price = side === "merchant" ? merchant : quote?.[side]?.price ?? (side === "ask" ? fallback : null);
+  const sold = side === "bid" ? atBid : quantity;
+  const net = side === "merchant" ? merchantNet : side === "bid" ? bidNet : marketNet(price, sold);
+  return { item, quote, price, quantity, sold, net, atBid, bidNet, merchantNet, merchant, advantage };
+}
+
+function evaluateOption(option, book, side, target, recipes) {
+  const output = toCount(option.output);
+  const seconds = parseValue(option.seconds);
+  const xp = parseValue(option.experience);
+  const invalid = reason => ({ option, value: null, missing: [reason], notes: [] });
+  if (!output || !seconds || (target && !xp)) return invalid("缺少产量、耗时或经验");
+  const runs = target ? option.perHour ? target / xp : Math.max(1, Math.ceil(target / xp - 1e-9))
+    : Math.floor(3600 / seconds + 1e-9);
+  if (!(runs > 0 && Number.isSafeInteger(Math.ceil(runs) * output))) return invalid("没有可结算的完整产量");
+  let plan = productionPlan(option, runs, recipes);
+  if (recipes && target && !option.perHour && runs > 1 && plan.experience > xp * runs + 1e-8) {
+    // 同技能的前置制作也给经验。求达到目标所需的最少完整成品批次。
+    let low = 0;
+    let high = runs;
+    while (high - low > 1) {
+      const mid = Math.floor((high + low) / 2);
+      const next = productionPlan(option, mid, recipes);
+      if (next.experience + 1e-8 >= target) {
+        high = mid;
+        plan = next;
+      } else low = mid;
+    }
+  }
+  if (recipes && !target && plan.time > 3600 + 1e-8) {
+    // 半成品要凑整批，不能用平均每件耗时直接折算时薪。
+    let low = 0;
+    let high = runs;
+    while (high - low > 1) {
+      const mid = Math.floor((high + low) / 2);
+      const next = productionPlan(option, mid, recipes);
+      if (next.time <= 3600 + 1e-8) {
+        plan = next;
+        low = mid;
+      } else high = mid;
+    }
+    if (!low) return invalid("含前置制作，一小时做不完一次");
+  }
+  const { time, missing, inputs, experience } = plan;
+  const xpRate = !missing.size && experience > 0 && time > 0 ? experience * 60 / time : null;
+  const units = Math.floor(output * plan.runs);
+  if (!units || !Number.isSafeInteger(Math.ceil(time))) return invalid("有效产量或耗时不足");
+  const notes = new Set();
+  const uncertain = [];
+  let total = plan.fees;
+  for (const input of inputs) {
+    const { item, need } = input;
+    const quote = book.lookup(item);
+    const ask = quote?.ask;
+    const price = ask?.price ?? (!item.autoPrice ? toMoney(item.price) : null);
+    const available = ask?.quantity;
+    Object.assign(input, { price, available, manual: !ask && price != null });
+    if (price == null) missing.add(item.name + "缺左一");
+    else if (!ask) notes.add("含手填材料价");
+    else if (available == null || available < need) {
+      const short = (available ?? ask.volume) < need && (available ?? ask.volume) != null;
+      uncertain.push(item.name + (short ? "左一不足" : "左一量待核"));
+    }
+    if (quote?.source === "list") notes.add("含未分级列表价");
+    total += price == null ? NaN : Math.round(price * 100) * need;
+  }
+  const expenses = Number.isSafeInteger(total) ? total / 100 : null;
   const products = option.products ?? [{ ...option, weight: 1 }];
-  const weights = products.reduce((total, item) => total + item.weight, 0);
-  const mixed = products.length > 1;
-  if (mixed) notes.add("按掉落权重估算");
+  const weight = products.reduce((sum, item) => sum + item.weight, 0);
+  if (products.length > 1) notes.add("多产物按掉落权重估算");
   const sales = products.map(item => {
-    const quantity = runs * option.output * item.weight / weights;
-    const price = priceOf(item, side, quantity);
-    const payout = count => count === 0 ? 0 : side === "merchant" ? merchantIncome(price, count) : estimateSale({ price, quantity: count }).net;
-    const lower = Math.floor(quantity);
-    const upper = Math.ceil(quantity);
-    const low = payout(lower);
-    const high = lower === upper ? low : payout(upper);
-    const net = low == null || high == null ? null : low + (high - low) * (quantity - lower);
-    return { item, price, quantity, net };
+    const quote = book.lookup(item);
+    const row = saleRow(item, units * item.weight / weight, quote, side, toCount(option.salePrice) || null);
+    if (side === "bid" && !row.atBid) missing.add(item.name + (row.atBid === 0 ? "无右一" : "右一数量待核"));
+    if (side === "ask" && !row.price) missing.add(item.name + "缺左一");
+    if (side === "ask" && !quote?.ask && row.price) notes.add("手填挂售价");
+    if (side === "merchant" && !row.merchant) missing.add(item.name + (quote?.merchantBlocked ? "商人不收" : "缺商人价"));
+    if (quote?.source === "list") notes.add("含未分级列表价");
+    return row;
   });
-  const receipts = sales.every(row => row.net != null) ? sales.reduce((total, row) => total + row.net, 0) : null;
-  if (!missing.length && (expenses == null || receipts == null || receipts > Number.MAX_SAFE_INTEGER)) missing.push("可精确计算的金额");
-  const profit = missing.length ? null : receipts - expenses;
-  const netCost = profit != null && target ? -profit : null;
+  const receipts = sales.every(row => row.net != null) ? sales.reduce((sum, row) => sum + row.net, 0) : null;
+  if (!missing.size && (expenses == null || receipts == null || receipts > Number.MAX_SAFE_INTEGER)) missing.add("金额超出计算范围");
+  const profit = expenses == null || receipts == null || receipts > Number.MAX_SAFE_INTEGER ? null : receipts - expenses;
   const hourly = profit == null ? null : target ? profit * 3600 / time : profit;
-  const price = mixed ? null : sales[0].price;
-  const breakEven = mixed ? null : estimateSale({ cost: expenses, quantity: runs * option.output, merchant: book.lookup(option)?.merchant }).breakEven;
+  const value = missing.size || uncertain.length ? null : profit;
   return {
-    option, cost, price, expenses, receipts, sales, profit, runs, time, breakEven, netCost, hourly,
-    value: target ? netCost : hourly, missing, notes: [...notes]
+    option, side, target, value, profit, hourly: value == null ? null : hourly, experience, xpRate, sales, expenses, receipts, units,
+    cost: expenses == null ? null : expenses / plan.runs, price: sales.length === 1 ? sales[0].price : null,
+    time, runs: plan.runs, inputs, steps: plan.steps, fees: plan.fees / 100,
+    missing: [...missing, ...uncertain], notes: [...notes]
   };
 }
 
-function evaluateOption(option, book, side, target) {
-  if (option.code) return evaluateWork(option, book, side, target);
-  const output = toCount(option.output);
-  const seconds = parseValue(option.seconds);
-  const experience = parseValue(option.experience);
-  const fee = toMoney(option.fee);
-  const missing = [];
-  const notes = new Set();
-  const runs = target && experience ? (option.perHour ? target / experience : Math.ceil(target / experience)) : null;
-  const scale = runs ?? (seconds ? 3600 / seconds : 1);
-  if (!output) missing.push("产量");
-  if (!seconds) missing.push("耗时");
-  if (fee == null) missing.push("制作费");
-  if (target && !experience) missing.push("经验");
-  const product = book.lookup(option);
-  const lookup = (item, direction, quantity, fallback) => {
-    const market = item === option ? product : book.lookup(item);
-    const quote = market?.[direction];
-    const asks = direction === "ask";
-    if (!quote) {
-      const manual = asks && item !== option ? toMoney(fallback) : toCount(fallback) || null;
-      if (manual == null) missing.push(`${itemTitle(item)}${asks ? "左一" : "右一"}`);
-      else notes.add("含手填价");
-      return manual;
-    }
-    if (market.source === "list") notes.add("含未分级列表价");
-    if (item !== option || side === "bid") {
-      if (quote.quantity == null) notes.add("深度未知");
-      else if (quantity * scale > quote.quantity) notes.add("一档量不足");
-    }
-    return quote.price;
-  };
-  const materials = option.materials.map(row => {
-    const need = toCount(row.need);
-    if (!need) missing.push((row.name || "材料") + "用量");
-    const price = lookup(row, "ask", need, row.autoPrice ? null : row.price);
-    return { ...row, price };
-  });
-  const vendor = side === "merchant";
-  const price = vendor ? product?.merchantRaw ?? product?.merchant : lookup(option, side, output, option.salePrice);
-  if (vendor && !price) missing.push(itemTitle(option) + "回收价");
-  if (vendor && product?.merchantEstimated) notes.add("商人价为估算");
-  const cost = estimateBatch({ ...option, materials }).total;
-  const sale = estimateSale({ price: vendor ? null : price, quantity: output, cost, merchant: product?.merchant, merchantRaw: product?.merchantRaw });
-  if (vendor && sale.merchantNet != null && cost != null) sale.profit = sale.merchantNet - cost;
-  if (sale.belowMinimum) notes.add("售价低于挂单下限");
-  if (!missing.length && (cost == null || sale.profit == null)) missing.push("有效金额");
-  const profit = missing.length ? null : sale.profit;
-  let hourly = profit == null ? null : profit * 3600 / seconds;
-  if (hourly != null && (!Number.isFinite(hourly) || Math.abs(hourly) > Number.MAX_SAFE_INTEGER)) hourly = null;
-  let netCost = null;
-  if (profit != null && runs) {
-    if (option.perHour) {
-      const units = Math.floor(output * runs);
-      const revenue = units ? vendor ? merchantIncome(price, units) : estimateSale({ price, quantity: units }).net : 0;
-      if (revenue != null) netCost = -revenue;
-    } else {
-      const costCents = -Math.round(profit * 100) * runs;
-      if (Number.isSafeInteger(costCents)) netCost = costCents / 100;
-    }
+// 用当前可做的采集项目估算稳定的赚银速度，避免引入待核的市场挂单量。
+function gatheringIncome(options, book) {
+  let best = 0;
+  for (const option of options) {
+    if (option.kind !== "采集" || option.locked) continue;
+    const income = evaluateOption(option, book, "merchant").hourly;
+    if (income > best) best = income;
   }
-  const time = runs && seconds ? runs * seconds : null;
-  if (target && (!Number.isFinite(time) || time > Number.MAX_SAFE_INTEGER)) netCost = null;
-  const value = target ? netCost : hourly;
-  if (!missing.length && value == null) missing.push("可精确计算的金额或用时");
-  return {
-    option, price, cost, profit, hourly, netCost, runs, time, missing, notes: [...notes],
-    value, breakEven: sale.breakEven
-  };
+  return best > 0 ? Math.max(0.01, Math.round(best / 60 * 100) / 100) : null;
+}
+
+function rankExperience(result, income) {
+  const { xpRate, experience, time, value } = result;
+  const minutes = time / 60;
+  const funding = value == null || !income ? null : Math.max(0, -value) / income;
+  const adjusted = xpRate != null && funding != null ? experience / (minutes + funding) : null;
+  return { ...result, experienceMode: true, income, funding, adjusted, score: income == null ? xpRate ?? null : adjusted };
 }
 
 
@@ -3434,6 +3759,20 @@ function createAdventure({ data, showPane, inspect, choosePlan, chooseBatch }) {
 }
 
 
+function warehouseCount(bank, item) {
+  if (!bank) return "未读取";
+  const key = itemKey({ ...item, rarity: item.rarity || "rarity-0" });
+  return bank.items.reduce((total, row) => itemKey(row) === key ? total + row.quantity : total, 0);
+}
+
+function recipePrice(side, order) {
+  const label = side === "ask" ? "左一" : "右一";
+  if (!order) return label + (order === null ? "无单" : "未读取");
+  const qty = order.quantity;
+  const depth = qty >= 1000 ? Number((qty / 1000).toFixed(1)) + "k" : qty ?? "?";
+  return label + fmt(order.price) + "*" + depth;
+}
+
 const atlasSymbols = [
   [/技能书|卷轴|纸|图纸|典/, "M3 5q5-2 9 1 4-3 9-1v14q-5-2-9 1-4-3-9-1Zm9 1v14M6 9h3m6 0h3M6 12h3m6 0h3", "lilac"],
   [/锭|金条|晶砖/, "M3 13 7 7h11l3 5-4 5H5Zm4-6 2 5h12M9 12l-4 5m4-9h7", "sky"],
@@ -3550,21 +3889,31 @@ function createRecipeAtlas({ data, saveStars, openRecipes, chooseBatch, chooseSa
   }
 
   function tile(item, options = {}) {
-    const { state, live, adviser } = data();
+    const { state, live, adviser, stock } = data();
     const button = markItem(action(null, () => select(item, options.mode, options.grid), "item-tile"), item);
     const symbol = emblem(item, live.library);
     if (options.need) {
       const free = adviser.available(item);
       const short = free == null ? null : Math.max(0, options.need - free);
       button.dataset.supply = short == null ? "unknown" : short ? "missing" : "ready";
-      button.title = "需 " + options.need + " · 可用 " + fmt(free) + " · 左一 " + fmt(state.book.lookup(item)?.ask?.price);
+      button.title = "需 " + options.need + " · 可用 " + fmt(free) + (short ? " · 缺 " + fmt(short) : "");
       symbol.append(element("b", "×" + fmt(options.need)));
     } else if (options.output) symbol.append(element("b", "×" + fmt(options.output)));
     const label = item.rarity && item.rarity !== "rarity-0" ? itemTitle(item) : item.name;
     button.append(symbol, element("span", label, "tile-title"));
-    if (options.need) {
-      const free = adviser.available(item);
-      button.append(element("small", free == null ? "库存未知" : free < options.need ? "缺 " + fmt(options.need - free) : "已齐"));
+    if (!options.grid) {
+      const side = options.need ? "ask" : "bid";
+      const quote = state.book.lookup(item);
+      const count = warehouseCount(stock.sources.bank, item);
+      const note = element("small");
+      const price = element("span", recipePrice(side, quote?.[side]));
+      note.append(element("span", "仓库" + count), element("span", "，", "separator"), price);
+      button.append(note);
+      if (!backup && (!quote?.[side]?.quantity || Date.now() - quote.updated >= 60000)) {
+        platform.recipeBook?.(item)?.then(book => {
+          if (note.isConnected && book?.[side] !== undefined) price.textContent = recipePrice(side, book[side]);
+        });
+      }
     }
     if (options.grid) {
       const option = options.option;
@@ -3670,13 +4019,16 @@ function createRecipeAtlas({ data, saveStars, openRecipes, chooseBatch, chooseSa
   }
 
   function priceLine(item, context) {
-    const { state, adviser } = context;
+    const { state, adviser, stock } = context;
     const quote = state.book.lookup(item);
     const line = element("div", null, "atlas-prices");
-    const pairs = [["左一 · 买入", quote?.ask?.price], ["右一 · 卖出", quote?.bid?.price], ["可用库存", adviser.available(item)]];
+    const vendor = quote?.merchantBlocked ? "不收" : (quote?.merchantEstimated ? "约" : "") + fmt(quote?.merchant);
+    const available = adviser.available(item) ?? (stock.sources.bag && stock.sources.bank ? 0 : null);
+    const pairs = [["左一 · 买入", fmt(quote?.ask?.price)], ["右一 · 卖出", fmt(quote?.bid?.price)],
+      ["商人售价", vendor], ["可用库存", available == null ? "未读取" : fmt(available)]];
     for (const [label, amount] of pairs) {
       const block = element("div");
-      block.append(element("small", label), element("strong", fmt(amount)));
+      block.append(element("small", label), element("strong", amount));
       line.append(block);
     }
     return line;
@@ -3803,14 +4155,23 @@ function createRecipeAtlas({ data, saveStars, openRecipes, chooseBatch, chooseSa
     const heading = markItem(element("div", null, "heading"), item);
     const name = element("h2", item.rarity !== "rarity-0" || item.enhance ? itemTitle(item) : item.name);
     name.prepend(emblem(item, live.library));
-    heading.append(name, action("售价试算", () => chooseSale(item), "link"));
+    const buttons = element("div", null, "atlas-actions");
+    buttons.append(action("售价试算", () => chooseSale(item)));
+    if (platform.openMarket && !backup) {
+      const jump = action("跳转市场", async () => {
+        jump.disabled = true;
+        try { await platform.openMarket(item); } finally { jump.disabled = false; }
+      });
+      buttons.append(jump);
+    }
+    heading.append(name, buttons);
     hero.append(heading, priceLine(item, context));
     const held = adviser.held(item);
     const quote = state.book.lookup(item);
-    const vendor = quote?.merchantBlocked ? "商人不收" : "商人" + (quote?.merchantEstimated ? "约 " : " ") + fmt(quote?.merchant);
     const demand = adviser.demands.get(item.name);
-    hero.append(element("small", [vendor, quote?.source === "list" ? "市场为列表参考" : "",
-      demand ? "交付共需 " + demand + " · 本档已留 " + held : ""].filter(Boolean).join(" · ")));
+    const note = [quote?.source === "list" ? "市场为列表参考" : "",
+      demand ? "交付共需 " + demand + " · 本档已留 " + held : ""].filter(Boolean).join(" · ");
+    if (note) hero.append(element("small", note));
     const tabs = element("div", null, "segmented atlas-modes");
     const sourcesButton = action("R　配方与来源", () => select(item, "source"), "");
     const usesButton = action("U　用途 " + uses.length, () => select(item, "uses"), "");
@@ -3950,6 +4311,205 @@ function createRecipeAtlas({ data, saveStars, openRecipes, chooseBatch, chooseSa
 }
 
 
+const orderKey = item => itemKey({ ...item, rarity: item.rarity || "rarity-0" });
+
+function rankPrices(book, details, now = Date.now()) {
+  return {
+    lookup(item) {
+      const base = book.lookup(item);
+      const detail = details.get(orderKey(item));
+      if (!detail || now - detail.updated >= 60000 || base?.updated > detail.updated) return base;
+      return { ...base, ...detail, source: "depth", recent: detail.recent ?? base?.recent };
+    }
+  };
+}
+
+// 每次只核一小组，避免在“全部技能”里遍历整个市场。下一组由用户触发。
+function checkItems(results, book, limit) {
+  const requests = new Map();
+  function add(item) {
+    const key = orderKey(item);
+    if (!requests.has(key)) requests.set(key, item);
+  }
+  for (const entry of results.slice(0, limit)) {
+    for (const row of entry.sales ?? []) add(row.item);
+  }
+  for (const entry of results.slice(0, limit)) {
+    for (const row of [entry, entry.alternate]) {
+      for (const { item } of row?.inputs ?? []) if (book.lookup(item)?.ask) add(item);
+    }
+  }
+  return [...requests.values()].filter(item => book.lookup(item)?.source !== "depth");
+}
+
+async function checkPrices(items, details, active) {
+  const queue = items.slice(0, 30);
+  async function worker() {
+    while (queue.length && active()) {
+      const item = queue.shift();
+      const pending = platform.recipeBook(item);
+      if (!pending) continue;
+      const result = await pending;
+      if (active() && result?.ask !== undefined && result.bid !== undefined) {
+        const key = orderKey(item);
+        details.set(key, result);
+      }
+    }
+  }
+  await Promise.all([worker(), worker(), worker()]);
+}
+
+function earnings(amount) {
+  if (amount == null) return "收益待核";
+  if (Math.abs(amount) < 0.005) return "持平 0 银";
+  return (amount > 0 ? "盈利 " : "亏损 ") + signed(amount) + " 银";
+}
+
+function rankFormula(result) {
+  const { option, target, runs, steps, inputs, sales, expenses, receipts, fees, value, side, units } = result;
+  const body = element("div", null, "rank-formula");
+  const line = text => body.append(element("p", text));
+  if (steps) {
+    if (target && steps.some(({ row }) => row !== option && row.skill && row.skill === option.skill)) {
+      line("目标 " + fmt(target) + " 经验，含同技能前置经验，至少完成 " + fmt(runs) + " 次成品");
+    } else if (target) line("目标 " + fmt(target) + " ÷ " + fmt(parseValue(option.experience)) + " 经验" +
+      (option.perHour ? " = " : "，向上取整 ") + fmt(runs) + (option.perHour ? " 小时" : " 次"));
+    else line("一小时内完成 " + fmt(runs) + " 次，产出 " + fmt(units) + " 件");
+    for (const { row, turns, fee, seconds } of steps) {
+      const count = turns * parseValue(row.output, "count");
+      line(row.name + " × " + fmt(turns) + (row.perHour ? " 小时" : " 次") + " → " + fmt(row.perHour ? Math.floor(count) : count) +
+        " 件 · " + fmt(seconds * turns) + " 秒 · 制作费 " + fmt(fee) + " × " + fmt(turns) + " = " + fmt(fee * turns));
+      if (result.experienceMode && (row === option || (option.skill && row.skill === option.skill))) {
+        line((option.skill || "技能") + "经验 " + fmt(parseValue(row.experience)) + " × " + fmt(turns) + " = " + fmt(parseValue(row.experience) * turns));
+      }
+      if (row.materials.length) line("用料 " + row.materials.map(m => m.name + " × " + fmt(parseValue(m.need, "count") * turns)).join("、"));
+    }
+    for (const { item, need, price, available, manual } of inputs) {
+      const label = manual ? "手填" : "左一" + (available == null ? "量未知" : "有 " + fmt(available));
+      line(itemTitle(item) + "（" + label + "） " + fmt(need) + " × " + fmt(price) + " = " + fmt(price == null ? null : need * price));
+    }
+    if (expenses != null) line("采购 " + fmt(expenses - fees) + " + 制作费 " + fmt(fees) + " = " + fmt(expenses));
+    for (const row of sales) {
+      const { item, price, sold, net, quantity } = row;
+      if (sales.length > 1) line(item.name + " 预计 " + fmt(units) + " × " + fmt(item.weight) + " ÷ " +
+        fmt(sales.reduce((sum, sale) => sum + sale.item.weight, 0)) + " = " + fmt(quantity) + " 件");
+      if (sold == null || price == null) continue;
+      if (side === "bid") line("右一取产量 " + fmt(quantity) + " 与挂单 " + fmt(row.quote.bid.quantity) + " 的较小值，余 " +
+        fmt(quantity - sold) + " 件不计收入");
+      if (side === "merchant") line("商人免税 ⌊" + price + " × " + fmt(sold) + "⌋ = " + fmt(net));
+      else {
+        const gross = price * sold;
+        line((side === "ask" ? "假设挂售成交 " : "右一成交 ") + fmt(price) + " × " + fmt(sold) + " = " + fmt(gross));
+        if (Number.isInteger(sold)) line("税 ⌊" + fmt(gross) + " × 3%⌋ = " + fmt(Math.floor(gross * 3 / 100)) +
+          "，税后 " + fmt(net));
+        else line("相邻整数分别扣 ⌊成交额 × 3%⌋，按小数部分加权，税后约 " + fmt(net));
+      }
+    }
+    if (result.profit != null) line((value == null ? "参考 · " : "") + (target ? "本次净收益 " : "每小时净收益 ") +
+      fmt(receipts) + " − " + fmt(expenses) + " = " + signed(result.profit) + " 银");
+    if (result.xpRate != null && result.experienceMode) {
+      line("实得 " + fmt(result.experience) + " 经验 ÷ " + fmt(result.time) + " 秒 × 60 = " + fmt(result.xpRate) + " 经验/分");
+      if (result.adjusted != null) {
+        line("补赚用时 " + fmt(Math.max(0, -value)) + " 银 ÷ " + fmt(result.income) + " 银/分 = " + fmt(result.funding) + " 分");
+        line("综合 " + fmt(result.experience) + " ÷ (" + fmt(result.time / 60) + " + " + fmt(result.funding) + ") ≈ " +
+          fmt(result.adjusted) + " 经验/分");
+      }
+    }
+  }
+  if (result.missing.length) line(result.missing.join(" · "));
+  return body;
+}
+
+function priceBreakdown(result, scratch, selected, expanded) {
+  const { option, value, profit, expenses, receipts, runs, time, side } = result;
+  const key = JSON.stringify([optionKey(option), scratch, result.experienceMode]);
+  const wrap = element("div", null, "rank-price" + (selected ? " selected" : ""));
+  const button = element("button", null, "rank-amount");
+  const top = element("span", null, "line");
+  const text = !option.materials.length ? "直接产出" : scratch ? "从零制作" : "左一直购";
+  const label = (value == null && profit != null ? "参考 · " : "") + earnings(profit);
+  const price = element("strong", label);
+  price.dataset.tone = value == null ? "" : tone(profit);
+  top.append(element("b", text), price);
+  button.append(top);
+  if (result.steps) {
+    if (result.xpRate != null && result.experienceMode) {
+      const rates = element("span", null, "rank-rates");
+      rates.append(element("span", "实得 " + fmt(result.xpRate) + " 经验/分"));
+      if (result.income != null) rates.append(element("span", result.adjusted == null ? "综合待核" : "综合 " + fmt(result.adjusted) + " 经验/分"));
+      button.append(rates);
+    }
+    button.append(element("small", fmt(runs) + (option.perHour ? " 小时" : " 次") + " · " + duration(time) +
+      " · 成本 " + fmt(expenses) + " · " + (side === "ask" ? "预收 " : "实收 ") + fmt(receipts)));
+  }
+  if (result.missing.length) button.append(element("small",
+    result.missing.length > 2 ? result.missing[0] + " 等 " + result.missing.length + " 项 · 展开查看" : result.missing.join(" · "), "gold"));
+  button.setAttribute("aria-label", text + " " + label + "，展开或收起计算过程");
+  const body = rankFormula(result);
+  const show = open => {
+    button.setAttribute("aria-expanded", String(open));
+    body.hidden = !open;
+  };
+  show(expanded.has(key));
+  button.addEventListener("pointerenter", event => {
+    if (event.pointerType === "mouse" && !button.closest("[data-wr-phone]")) show(true);
+  });
+  wrap.addEventListener("pointerleave", () => show(expanded.has(key)));
+  button.addEventListener("click", () => {
+    if (expanded.has(key)) expanded.delete(key);
+    else expanded.add(key);
+    show(expanded.has(key));
+  });
+  wrap.append(button, body);
+  return wrap;
+}
+
+function marketSummary(row, observe) {
+  const { item, quote, atBid, quantity, bidNet, merchant, merchantNet, advantage } = row;
+  const box = element("div", null, "rank-market");
+  const bid = quote?.bid;
+  const ask = quote?.ask;
+  const supply = quote?.asks ?? ask?.volume;
+  const demand = quote?.bids ?? bid?.volume;
+  const order = bid ? "右一 " + fmt(bid.price) + " × " + (bid.quantity == null ? "?" : fmt(bid.quantity)) : "";
+  const count = atBid == null ? "即卖量待核" : "即卖 " + fmt(atBid) + " / " + fmt(quantity) + " 件";
+  const summary = element("strong", [count, order, atBid ? "税后 " + fmt(bidNet) : "",
+    atBid != null && quantity > atBid ? "余 " + fmt(quantity - atBid) + " 件" : ""].filter(Boolean).join(" · "));
+  summary.dataset.tone = atBid === quantity ? "good" : "warn";
+  box.append(summary);
+  const merchantText = quote?.merchantBlocked ? "商人不收" : merchant == null ? "商人价未知" :
+    "全卖商人 " + (quote?.merchantEstimated ? "约 " : "") + fmt(merchantNet) + " 银 · 单价 " + fmt(merchant);
+  box.append(element("p", merchantText));
+  if (advantage > 0) {
+    const warning = element("strong", "右一税后低于商人 · 同卖 " + fmt(atBid) + " 件，商人多得 " + fmt(advantage) + " 银");
+    warning.dataset.tone = "warn";
+    box.append(warning);
+  }
+  const listing = element("p");
+  const signal = element("p");
+  box.append(listing, signal);
+  function paint(history) {
+    const { volume, average, days } = history ?? {};
+    const recent = quote?.recent;
+    const change = bid && average > 0 ? (bid.price / average - 1) * 100 : null;
+    listing.textContent = ["在售 " + fmt(supply), "收购 " + fmt(demand), "近期成交 " + fmt(recent),
+      change == null ? "" : "右一较均价 " + signed(change) + "%"].filter(Boolean).join(" · ");
+    const pressure = supply == null || volume == null ? "饱和度未知" : !supply ? "暂无在售" :
+      !volume ? "有卖单，无成交" : supply >= volume ? "在售饱和" : supply * 2 >= volume ? "在售偏多" : "在售较少";
+    signal.textContent = days ? "近 " + days + " 天成交 " + fmt(volume) + " · 均价 " + fmt(average) + " · " + pressure +
+      (volume < 10 ? " · 样本少" : "") : "成交量待核 · 饱和度未知";
+    signal.dataset.tone = supply > 0 && volume != null && supply * 2 >= volume ? "warn" : "";
+  }
+  paint();
+  if (observe && platform.rankHistory) observe(box, () => {
+    platform.rankHistory(item)?.then(history => {
+      if (history && box.isConnected) paint(history);
+    });
+  });
+  return box;
+}
+
+
 function workTitle(option) {
   return option.place || (option.products?.length > 1 ? option.products.map(item => item.name).join("、") : option.name);
 }
@@ -3991,6 +4551,7 @@ function optionButton(title, lines, onClick) {
 
 function createWorkshop({ data, saveOptions, saveStars, showPane, openRecipes, openAdventure, chooseBatch, chooseSale, choosePlan, transferOption }) {
   let rankMode = "profit";
+  let xpMode = "balanced";
   let rankLimit = stepSize;
   const atlas = createRecipeAtlas({ data, saveStars, openRecipes, chooseBatch, chooseSale, choosePlan, pickButton, openAdventure });
   let pickerLimit = stepSize;
@@ -4116,49 +4677,69 @@ function createWorkshop({ data, saveOptions, saveStars, showPane, openRecipes, o
     byId("picker").showModal();
   }
 
+  const historyLoads = new WeakMap();
+  const visibleMarkets = typeof IntersectionObserver === "function" && new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting || !entry.target.isConnected) continue;
+      visibleMarkets.unobserve(entry.target);
+      historyLoads.get(entry.target)?.();
+    }
+  }, { rootMargin: "180px" });
+  function onVisible(box, read) {
+    if (!visibleMarkets) return read();
+    historyLoads.set(box, read);
+    visibleMarkets.observe(box);
+  }
+
   function rankRow(result, index) {
-    const { option, value, price, cost, runs, time, missing, notes } = result;
+    const { option, score, price, cost, runs, missing, notes } = result;
     const upgrade = rankMode === "upgrade";
-    const winner = index === 0 && value != null;
+    const winner = index === 0 && score != null;
     const card = element("article", null, "card pad stack rank-card" + (winner ? " winner" : ""));
     const header = element("div", null, "heading");
     const name = option.code ? workTitle(option) : option.activity ? `${option.activity} · ${itemTitle(option)}` : itemTitle(option);
-    header.append(element("h2", name), element("span", value == null ? "未排名" : "第 " + (index + 1) + " 名", "eyebrow"));
+    header.append(element("h2", name), element("span", score == null ? "未排名" : "第 " + (index + 1) + " 名", "eyebrow"));
     card.append(option.products?.length > 1 ? header : markItem(header, option));
     const unit = option.code ? "每次" : option.perHour ? "每小时" : "每批";
     const description = [option.skill, option.output ? `${unit} ${fmt(parseValue(option.output, "count"))} 件` : "",
       option.seconds ? `${fmt(parseValue(option.seconds))} 秒` : "",
       option.experience ? `${fmt(parseValue(option.experience))} 经验` : ""].filter(Boolean).join(" · ");
-    if (description) card.append(element("p", description, "hint"));
-    if (value == null) {
-      const warning = element("p", missing.join("、"), "hint");
-      warning.dataset.tone = "warn";
-      card.append(warning);
-    } else {
-      const line = element("div", null, "line");
-      const label = upgrade ? "升级净花费" : "每小时净利";
-      const amount = element("strong", (upgrade ? fmt(value) : signed(value)) + " 银", "big");
-      amount.dataset.tone = tone(upgrade ? -value : value);
-      line.append(element("span", label), amount);
-      card.append(line);
-      if (option.code) {
-        const period = upgrade ? `${fmt(runs)} 次 · ${duration(time)}` : `${fmt(runs)} 次/时`;
-        card.append(element("p", `${period} · 成本 ${fmt(result.expenses)} · 实收 ${fmt(result.receipts)}`, "hint"));
-        const products = result.sales.map(row => `${row.item.name} × ${fmt(row.quantity)}，单价 ${fmt(row.price)}`);
-        card.append(element("p", products.join("；"), "hint"));
-      } else {
-        const explanation = [`${unit}成本 ${fmt(cost)}`, `售价 ${fmt(price)}`, `保本 ${fmt(result.breakEven)}`];
-        if (upgrade) explanation.push(option.perHour ? duration(time) : `${fmt(runs)} 批 / ${duration(time)}`);
-        card.append(element("p", explanation.join(" · "), "hint"));
-      }
-      if (notes.length) card.append(element("p", notes.join(" · "), "hint gold"));
+    if (upgrade && score != null) {
+      card.append(element("strong", (xpMode === "balanced" ? "综合 " : "实得 ") + fmt(score) + " 经验/分", "rank-score"));
     }
+    if (description) card.append(element("p", description, "hint"));
+    if (result.sales || result.alternate?.sales) {
+      const selected = byId("rankBasis").value;
+      const direct = selected === "direct" ? result : result.alternate;
+      const scratch = selected === "direct" ? result.alternate : result;
+      const sale = { bid: "右一即卖", ask: "左一挂售假设成交", merchant: "商人回收" }[byId("sellSide").value];
+      const heading = element("div", null, "line rank-label");
+      heading.append(element("b", (result.target ? "升级净收益" : "每小时净收益") + " · " + sale), element("small", "点价格看公式"));
+      card.append(heading, priceBreakdown(direct, false, selected === "direct", expanded));
+      if (option.materials.length) card.append(priceBreakdown(scratch, true, selected === "scratch", expanded));
+      const rows = result.sales ?? result.alternate.sales;
+      for (const row of rows) {
+        if (rows.length > 1) card.append(element("b", row.item.name));
+        card.append(marketSummary(row, !backup && onVisible));
+      }
+      if (notes?.length) card.append(element("p", notes.join(" · "), "hint gold"));
+    } else card.append(element("p", missing.join("、"), "hint gold"));
     const actions = element("div", null, "actions");
     if (byId("rankScope").value === "picks") {
       actions.append(action("移除", () => togglePick(option), "link remove-option"));
     } else if (option.code) actions.append(pickButton(option));
+    if (platform.openMarket && !backup) {
+      const items = option.products ?? [option];
+      for (const item of items) {
+        const jump = action(items.length === 1 ? "跳转市场" : item.name + "市场", async () => {
+          jump.disabled = true;
+          try { await platform.openMarket(item); } finally { jump.disabled = false; }
+        }, "link rank-jump");
+        actions.append(jump);
+      }
+    }
     if (option.code) {
-      const turns = upgrade && Number.isSafeInteger(runs) && runs > 0 ? runs : undefined;
+      const turns = result.target && Number.isSafeInteger(runs) && runs > 0 ? runs : undefined;
       if (option.kind === "制作") actions.append(action("看配方", () => chooseBatch(option, turns)));
       if (!option.locked) actions.append(action("规划", () => choosePlan(option, turns)));
     } else {
@@ -4185,7 +4766,7 @@ function createWorkshop({ data, saveOptions, saveStars, showPane, openRecipes, o
     byId("rankProgress").hidden = !upgrade || !skill;
     if (!upgrade || !skill) return null;
     if (!automatic) {
-      put("rankProgress", "没有读取到本级经验，请填还差多少经验。");
+      put("rankProgress", "未读取到本级经验，默认按一小时计算，可填写还需经验。");
       return parseValue(byId("targetXP").value);
     }
     input.placeholder = level < 200 ? `下一级 · ${level + 1}` : "已满级";
@@ -4208,7 +4789,7 @@ function createWorkshop({ data, saveOptions, saveStars, showPane, openRecipes, o
         rankLimit = stepSize;
         showPane("rank", true);
       }, "leader");
-      const amount = element("strong", signed(value) + " 银");
+      const amount = element("strong", earnings(value));
       amount.dataset.tone = tone(value);
       button.append(element("b", option.skill), element("span", workTitle(option)), amount);
       return button;
@@ -4226,7 +4807,39 @@ function createWorkshop({ data, saveOptions, saveStars, showPane, openRecipes, o
     if (canFill) put("rankFillXP", `填入${live.activeSkill.name}升级所需 · ${fmt(live.activeSkill.xp)} 经验`);
   }
 
-  function displayRanks() {
+  const expanded = new Set();
+  const details = new Map();
+  let checking;
+  let delay;
+
+  async function verifyRows(rows, depth) {
+    if (checking || backup || byId("rankPane").hidden || !platform.recipeBook) return;
+    clearTimeout(delay);
+    const request = {};
+    checking = request;
+    const active = () => checking === request && !backup && !byId("rankPane").hidden;
+    const button = byId("rankVerify");
+    button.disabled = true;
+    button.textContent = "核价中…";
+    try {
+      const items = checkItems(rows, depth, stepSize);
+      await checkPrices(items, details, active);
+    } finally {
+      if (checking === request) {
+        checking = null;
+        if (!byId("rankPane").hidden) displayRanks(false);
+      }
+    }
+  }
+
+  function resetRanks() {
+    checking = null;
+    clearTimeout(delay);
+    expanded.clear();
+    details.clear();
+  }
+
+  function displayRanks(automatic = true) {
     const { live, state } = data();
     displayFallback(live);
     const { library } = live;
@@ -4242,31 +4855,81 @@ function createWorkshop({ data, saveOptions, saveStars, showPane, openRecipes, o
     const target = rankTarget(skill, upgrade, library);
     const candidates = pool.filter(option => !skill || option.skill === skill);
     const side = byId("sellSide").value;
-    const ready = !upgrade || (skill && target);
-    const results = ready ? candidates.map(option => option.code && !byCode.has(option.code)
-      ? { option: { ...option, locked: "项目未加载" }, value: null, missing: ["未读到此项目，请检查角色或配方版本"] }
-      : evaluateOption(option, state.book, side, target)) : [];
+    const balanced = upgrade && xpMode === "balanced";
+    byId("experienceModes").hidden = !upgrade;
+    byId("incomeField").hidden = !balanced;
+    pressGroup("xp-mode", xpMode);
+    const field = byId("rankIncome");
+    const benchmark = balanced ? gatheringIncome(options, state.book) : null;
+    field.placeholder = benchmark ? "采集 " + fmt(benchmark) : "默认 100";
+    const income = balanced ? (field.value.trim() ? parseValue(field.value, "money") : benchmark ?? 100) : null;
+    const byHour = !byId("xpGoal").hidden && !byId("targetXP").value.trim();
+    const ready = !upgrade || (skill && (target || byHour) && (!balanced || income));
+    const depth = rankPrices(state.book, details);
+    const recipes = craftIndex(options);
+    const scratch = byId("rankBasis").value === "scratch";
+    function evaluate(option, index) {
+      const result = evaluateOption(option, depth, side, target, index);
+      return upgrade ? rankExperience(result, income) : { ...result, score: result.value };
+    }
+    const results = ready ? candidates.map(option => {
+      if (option.code && !byCode.has(option.code)) return {
+        option: { ...option, locked: "项目未加载" }, score: null, value: null, missing: ["未读到此项目，请检查角色或配方版本"]
+      };
+      const direct = evaluate(option);
+      const full = option.materials.length ? evaluate(option, recipes) : direct;
+      return scratch ? { ...full, alternate: direct } : { ...direct, alternate: full };
+    }) : [];
+    // 只给可执行的方案排名。待核对项目优先展示已有买卖报价的配方。
+    function pendingOrder(entry) {
+      if (!entry.sales || entry.option.locked) return 4;
+      if (side === "bid" && !entry.sales.every(row => row.quote?.bid)) return 3;
+      if (entry.inputs.some(input => input.price == null)) return 2;
+      if (entry.inputs.some(input => input.available != null && input.available < input.need)) return 1;
+      return 0;
+    }
     results.sort((first, second) => {
-      if (first.value == null || second.value == null) return Number(first.value == null) - Number(second.value == null);
-      return upgrade ? first.value - second.value || first.time - second.time : second.value - first.value;
+      if (first.score == null && second.score == null) return pendingOrder(first) - pendingOrder(second) ||
+        (upgrade ? (second.xpRate ?? 0) - (first.xpRate ?? 0) : 0);
+      if (first.score == null || second.score == null) return Number(first.score == null) - Number(second.score == null);
+      return second.score - first.score || first.time - second.time;
     });
-    const valid = results.filter(result => result.value != null).length;
-    put("rankCount", `${valid} 可比 / ${candidates.length} 项`);
-    const hint = [upgrade ? "固定做同一项目，按成本减实收从低到高排，负数表示赚钱。" : "按每小时净利从高到低排。"];
-    if (scope === "ready") hint.push("现料够做至少一次，后续缺料按左一补。");
-    if (ready && candidates.length > valid) hint.push(`${candidates.length - valid} 项资料不足或未解锁，不排名。`);
-    if (!upgrade && valid && results[0].value <= 0) hint.push("当前可比项目均没有正收益。");
+    const valid = results.filter(result => result.score != null).length;
+    put("rankCount", `${valid} 已排名 / ${candidates.length} 项`);
+    const hint = [!upgrade ? "按每小时净收益从高到低排。" : balanced ?
+      "综合经验/分 = 实得经验 ÷（工作分钟 + 补赚亏损的分钟）。" : "按实得经验/分从高到低排，价格和销量不影响名次。"];
+    if (balanced && !field.value.trim()) hint.push(benchmark ? "赚银速度取可做采集卖商人的最高值，可改填。" : "无采集数据，暂按 100 银/分，可改填。");
+    if (balanced && !income) hint.push("请填写大于 0 的赚银速度。");
+    if (side === "bid") hint.push("仅算右一能收的数量，余货不计收入。");
+    if (side === "ask") hint.push("假设全部挂售成交，不能保证即卖。");
+    if (scope === "ready") hint.push("现料至少够做一次。");
+    if (ready && candidates.length > valid && (!upgrade || balanced)) hint.push("缺价、数量待核、材料不足或未解锁不排名。");
     put("rankHint", hint.join(""));
+    const verify = byId("rankVerify");
+    const needsCheck = results.filter(entry => entry.value == null && pendingOrder(entry) === 0 &&
+      (entry.inputs.some(input => input.available == null && !input.manual) ||
+        side === "bid" && entry.sales.some(row => row.atBid == null)));
+    verify.hidden = !platform.recipeBook || backup || !results.length || live.sync?.auto === false;
+    verify.textContent = checking ? "核价中…" : needsCheck.length ? "核对下组报价" : "核对当前报价";
+    verify.disabled = Boolean(checking);
+    verify.onclick = () => verifyRows(needsCheck.length ? needsCheck : results, depth);
+    if (!verify.hidden && automatic && !checking) {
+      clearTimeout(delay);
+      delay = setTimeout(() => verifyRows(results, depth), 400);
+    }
     displayLeaders(results, !upgrade && !skill);
     let empty = picks ? "还没有自选。去合成表点「＋对比」，或从最赚钱排行添加。" : !options.length
       ? "尚未加载角色项目。油猴版进入角色后会自动列出，也可查看自选。" : "没有符合条件的项目，请换个范围或技能。";
     if (upgrade && pool.length && !skill) empty = "请选择有技能名称的方案。";
-    else if (upgrade && candidates.length && !target) empty = "请核对升级目标。";
+    else if (balanced && !income) empty = "请输入有效的赚银速度，或留空使用默认值。";
+    else if (upgrade && candidates.length && !target && !byHour) empty = "请核对升级目标。";
+    if (visibleMarkets) visibleMarkets.disconnect();
     paintRows("rank", results, rankLimit, rankRow, empty);
   }
 
   function show() {
     atlas.show();
+    if (byId("rankPane").hidden) { checking = null; clearTimeout(delay); }
     if (!byId("rankPane").hidden) displayRanks();
   }
 
@@ -4285,22 +4948,26 @@ function createWorkshop({ data, saveOptions, saveStars, showPane, openRecipes, o
   }
 
   function preview(active) {
+    resetRanks();
     atlas.preview(active);
-    const fields = ["rankScope", "rankSkill", "targetLevel", "targetXP", "sellSide", "recipeSearch", "recipeScope", "recipeSkill"];
+    const fields = ["rankScope", "rankSkill", "targetLevel", "targetXP", "rankIncome", "rankBasis", "sellSide", "recipeSearch", "recipeScope", "recipeSkill"];
     if (active) {
       const skills = ["rankSkill", "recipeSkill"].map(id => [id, Array.from(byId(id).options)]);
-      backup = { rankMode, goalSkill, skills, values: Object.fromEntries(fields.map(id => [id, byId(id).value])) };
+      backup = { rankMode, xpMode, goalSkill, skills, values: Object.fromEntries(fields.map(id => [id, byId(id).value])) };
       rankMode = "profit";
+      xpMode = "balanced";
       goalSkill = undefined;
       byId("rankScope").value = byId("recipeScope").value = "eligible";
+      byId("rankBasis").value = "direct";
       byId("sellSide").value = "bid";
-      for (const id of ["rankSkill", "targetLevel", "targetXP", "recipeSearch", "recipeSkill"]) byId(id).value = "";
+      for (const id of ["rankSkill", "targetLevel", "targetXP", "rankIncome", "recipeSearch", "recipeSkill"]) byId(id).value = "";
     } else {
-      ({ rankMode, goalSkill } = backup);
+      ({ rankMode, xpMode, goalSkill } = backup);
       for (const [id, options] of backup.skills) byId(id).replaceChildren(...options);
       for (const id of fields) byId(id).value = backup.values[id];
       backup = null;
     }
+    validate(byId("rankIncome"));
     validate(byId("targetLevel"));
     validate(byId("targetXP"));
     rankLimit = stepSize;
@@ -4308,14 +4975,23 @@ function createWorkshop({ data, saveOptions, saveStars, showPane, openRecipes, o
 
   function start() {
     for (const button of all("[data-rank-mode]")) button.addEventListener("click", () => {
+      checking = null;
+      clearTimeout(delay);
       rankMode = button.dataset.rankMode;
       rankLimit = stepSize;
       if (rankMode === "profit") byId("rankSkill").value = "";
       displayRanks();
     });
+    for (const button of all("[data-xp-mode]")) button.addEventListener("click", () => {
+      xpMode = button.dataset.xpMode;
+      rankLimit = stepSize;
+      displayRanks();
+    });
     atlas.start();
-    for (const id of ["rankSkill", "sellSide", "rankScope", "targetLevel", "targetXP"]) {
-      byId(id).addEventListener(id.startsWith("target") ? "input" : "change", event => {
+    for (const id of ["rankSkill", "rankBasis", "sellSide", "rankScope", "targetLevel", "targetXP", "rankIncome"]) {
+      byId(id).addEventListener(id.startsWith("target") || id === "rankIncome" ? "input" : "change", event => {
+        checking = null;
+        clearTimeout(delay);
         validate(event.target);
         if (id === "rankScope" && rankMode === "profit") byId("rankSkill").value = "";
         rankLimit = stepSize;
@@ -4350,7 +5026,7 @@ function createWorkshop({ data, saveOptions, saveStars, showPane, openRecipes, o
     });
   }
 
-  return { start, show, observe, add, isPicked, togglePick, viewPicks, preview, inspect: atlas.inspect, reset: atlas.reset };
+  return { start, show, observe, add, isPicked, togglePick, viewPicks, preview, inspect: atlas.inspect, reset() { resetRanks(); atlas.reset(); } };
 }
 
 

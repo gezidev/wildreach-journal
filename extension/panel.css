@@ -330,13 +330,33 @@ select { cursor: pointer; padding-right: 4px; }
 .rank-card { gap: 8px; }
 .rank-card.winner { border-color: #ac8153; background: linear-gradient(112deg, #423139, var(--card) 78%); }
 .rank-card h2 { display: block; }
-.rank-card .line .big { font-size: 19px; }
+.rank-label { font-size: 13px; }
+.rank-label small { color: var(--muted); }
+.rank-price { background: var(--field); border-left: 3px solid var(--line); }
+.rank-price.selected { border-left-color: var(--gold); }
+.rank-price .rank-amount {
+  width: 100%; display: grid; text-align: left; justify-content: stretch; gap: 2px;
+  background: transparent; border: 0; padding: 8px 10px; font-size: 14px;
+}
+.rank-amount .line { flex-wrap: wrap; }
+.rank-amount .line strong { font-size: 16px; }
+.rank-rates { display: flex; gap: 3px 14px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
+.rank-price.selected .rank-rates > :last-child { color: var(--gold); }
+.rank-card .rank-score { font-size: 17px; color: var(--gold); }
+.rank-label { flex-wrap: wrap; }
+.rank-amount strong::after { content: " ▾"; color: var(--muted); font-size: 13px; }
+.rank-amount[aria-expanded=true] strong::after { content: " ▴"; }
+.rank-amount small, .rank-formula, .rank-market { font-size: 13px; font-weight: 400; }
+.rank-amount small:not(.gold), .rank-market p { color: var(--muted); }
+.rank-formula { padding: 8px 10px; border-top: 1px solid var(--line); line-height: 1.7; }
+.rank-market { display: grid; gap: 2px; }
+.rank-market strong { font-size: 14px; }
+.rank-market p[data-tone=warn] { color: var(--red); }
 .rank-card .actions { gap: 12px; justify-content: flex-end; flex-wrap: wrap; }
 .rank-card .actions button { flex: none; }
 .rank-card .actions .remove-option { color: var(--muted); }
 .rank-card .actions > :first-child { margin-right: auto; }
-#rankPane .fields:has(#levelGoal[hidden] + #xpGoal[hidden]) label:nth-child(3) { grid-column: var(--rank-price-column, 1 / -1); }
-#rankLinks { justify-content: space-between; }
+#rankLinks { justify-content: space-between; flex-wrap: wrap; }
 #rankLinks > button { flex: none; margin: 0; padding: 0; }
 .leader { grid-template-columns: minmax(3em, auto) minmax(0, 1fr) auto; gap: 10px; font-size: 13px; }
 .leader b { color: var(--muted); }
@@ -426,18 +446,27 @@ kbd { padding: 1px 5px; font-family: inherit; font-size: 12px; font-weight: 600;
 }
 .atlas-hero { background: linear-gradient(115deg, #e9a95f14, transparent 72%), var(--field); border-color: color-mix(in srgb, var(--gold) 23%, var(--line)); }
 .atlas-hero h2 { font-size: 17px; color: var(--gold); }
-.atlas-prices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding-block: 4px; }
+.atlas-hero .heading { flex-wrap: wrap; }
+.atlas-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; }
+.atlas-actions .link { margin: 0; padding-inline: 5px; }
+.atlas-actions .link + .link { border-left: 1px solid var(--line); padding-left: 10px; }
+.atlas-prices { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding-block: 4px; }
 .atlas-prices > div { display: grid; gap: 2px; text-align: center; }
 .atlas-prices > div + div { border-left: 1px solid var(--line); }
-.atlas-prices strong { font-size: 16px; }
+.atlas-prices strong { font-size: 14px; }
 .atlas-prices > :first-child strong { color: var(--gold); }
 .atlas-prices > :nth-child(2) strong { color: var(--mint); }
 .atlas-formula .heading { font-size: 13px; flex-wrap: wrap; }
-.recipe-flow { display: grid; grid-template-columns: minmax(0, 1fr) 23px minmax(60px, 24%); align-items: center; gap: 5px; }
-.flow-inputs { grid-template-columns: repeat(auto-fit, minmax(min(64px, 100%), 1fr)); }
-.flow-arrow { color: var(--gold); font-size: 22px; text-align: center; }
+.recipe-flow { display: grid; grid-template-columns: minmax(0, 1fr) 23px minmax(104px, 28%); align-items: stretch; gap: 5px; }
+.flow-inputs { grid-template-columns: repeat(auto-fit, minmax(min(110px, 100%), 1fr)); }
+.recipe-flow .item-tile { container: recipe-item / inline-size; min-height: 90px; }
+.recipe-flow small { display: flex; flex-wrap: wrap; justify-content: center; margin-top: 0; font-size: 12px; line-height: 1.5; }
+@container recipe-item (max-width: 175px) {
+  .recipe-flow small { flex-direction: column; align-items: center; }
+  .recipe-flow .separator { display: none; }
+}
+.flow-arrow { align-self: center; color: var(--gold); font-size: 22px; text-align: center; }
 .recipe-flow > .item-tile { background-color: color-mix(in srgb, var(--gold) 9%, var(--field)); border-color: color-mix(in srgb, var(--gold) 48%, var(--line)); }
-.recipe-flow .item-tile { min-height: 90px; }
 .atlas-formula .actions, .travel-card .actions { gap: 6px; flex-wrap: wrap; }
 .atlas-formula .actions > button, .travel-card .actions > button { flex: 1 0 auto; min-width: 0; padding-inline: 6px; }
 .atlas-tags { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -487,11 +516,15 @@ kbd { padding: 1px 5px; font-family: inherit; font-size: 12px; font-weight: 600;
   .atlas-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
   .item-tile { padding-block: 12px; }
 }
+@container atlas (max-width: 345px) {
+  .atlas-prices { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 8px; }
+  .atlas-prices > div:nth-child(3) { border-left: none; }
+}
 @container atlas (max-width: 300px) {
   .atlas-hero, .atlas-formula, .atlas-relations { padding: 8px; }
   .atlas-hero h2 { font-size: 15px; }
-  .recipe-flow { grid-template-columns: minmax(0, 1fr) 17px 60px; gap: 3px; }
-  .flow-inputs { grid-template-columns: repeat(auto-fit, minmax(min(60px, 100%), 1fr)); gap: 4px; }
+  .recipe-flow { grid-template-columns: minmax(0, 1fr) 17px 40%; gap: 3px; }
+  .flow-inputs { gap: 4px; }
   .item-tile { font-size: 12px; }
   .flow-arrow { font-size: 17px; }
 }
